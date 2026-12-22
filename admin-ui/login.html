@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>登录 · HG</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <a class="brand" href="/login">
+      <span class="brand-mark" aria-hidden="true">h.</span>
+      <span class="brand-name">HG</span>
+    </a>
+    <h1>进入网关工作台</h1>
+    <div id="passkey-login-box" class="passkey-box" hidden>
+      <button type="button" class="primary full" id="passkey-login-btn">使用 Passkey 登录</button>
+      <div class="login-divider"><span>或使用管理密码</span></div>
+    </div>
+    <form id="login-form">
+      <label class="field" for="password">管理密码
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024" autofocus>
+      </label>
+      <button id="password-submit" class="primary full" type="submit">登录</button>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <p id="passkey-hint" class="login-hint" hidden></p>
+    </form>
+  </main>
+  <script src="/login.js" defer></script>
+</body>
+</html>

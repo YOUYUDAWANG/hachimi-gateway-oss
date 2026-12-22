@@ -1,0 +1,272 @@
+{
+  "claude_headers": {
+    "caller_ua": {
+      "Accept": [
+        "application/json"
+      ],
+      "Accept-Encoding": [
+        "gzip, deflate, br, zstd"
+      ],
+      "Anthropic-Version": [
+        "2023-06-01"
+      ],
+      "Content-Type": [
+        "application/json"
+      ],
+      "User-Agent": [
+        "synthetic-own-client/1.0"
+      ]
+    },
+    "no_caller_ua": {
+      "Accept": [
+        "application/json"
+      ],
+      "Accept-Encoding": [
+        "gzip, deflate, br, zstd"
+      ],
+      "Anthropic-Version": [
+        "2023-06-01"
+      ],
+      "Content-Type": [
+        "application/json"
+      ],
+      "User-Agent": [
+        "CLIProxyAPI/dev"
+      ]
+    }
+  },
+  "requests": [
+    {
+      "body": {
+        "model": "gemini-2.5-flash",
+        "project": "synthetic-project",
+        "request": {
+          "contents": [
+            {
+              "parts": [
+                {
+                  "text": "Describe this image, then call Bash."
+                },
+                {
+                  "inlineData": {
+                    "data": "aGVsbG8=",
+                    "mimeType": "image/png"
+                  }
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "generationConfig": {
+            "temperature": 0.3,
+            "thinkingConfig": {
+              "includeThoughts": true,
+              "thinkingBudget": 1024
+            }
+          },
+          "sessionId": "-5641372837292346196",
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "Synthetic companion. Preserve this identity."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "description": "Synthetic tool",
+                  "name": "Bash",
+                  "parameters": {
+                    "properties": {
+                      "command": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "command"
+                    ],
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "requestId": "agent-2ca2c0ae-946e-4264-ba29-b6c16b8b36f3",
+        "requestType": "agent",
+        "userAgent": "antigravity"
+      },
+      "headers": {
+        "Accept-Encoding": [
+          "gzip"
+        ],
+        "Content-Length": [
+          "727"
+        ],
+        "Content-Type": [
+          "application/json"
+        ],
+        "User-Agent": [
+          "antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)"
+        ]
+      }
+    },
+    {
+      "body": {
+        "model": "gemini-2.5-flash",
+        "project": "synthetic-project",
+        "request": {
+          "contents": [
+            {
+              "parts": [
+                {
+                  "text": "Describe this image, then call Bash."
+                },
+                {
+                  "inlineData": {
+                    "data": "aGVsbG8=",
+                    "mimeType": "image/png"
+                  }
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "generationConfig": {
+            "temperature": 0.3,
+            "thinkingConfig": {
+              "includeThoughts": true,
+              "thinkingBudget": 1024
+            }
+          },
+          "sessionId": "-5641372837292346196",
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "Synthetic companion. Preserve this identity."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "description": "Synthetic tool",
+                  "name": "Bash",
+                  "parameters": {
+                    "properties": {
+                      "command": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "command"
+                    ],
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "requestId": "agent-d8d8f4d1-740e-41eb-b545-37da5fe06bcc",
+        "requestType": "agent",
+        "userAgent": "antigravity"
+      },
+      "headers": {
+        "Accept-Encoding": [
+          "gzip"
+        ],
+        "Content-Length": [
+          "727"
+        ],
+        "Content-Type": [
+          "application/json"
+        ],
+        "User-Agent": [
+          "antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)"
+        ]
+      }
+    },
+    {
+      "body": {
+        "model": "gemini-2.5-flash",
+        "project": "synthetic-project",
+        "request": {
+          "contents": [
+            {
+              "parts": [
+                {
+                  "text": "Describe this image, then call Bash."
+                },
+                {
+                  "inlineData": {
+                    "data": "aGVsbG8=",
+                    "mimeType": "image/png"
+                  }
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "generationConfig": {
+            "temperature": 0.3,
+            "thinkingConfig": {
+              "includeThoughts": true,
+              "thinkingBudget": 1024
+            }
+          },
+          "sessionId": "-5641372837292346196",
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "Synthetic companion. Preserve this identity."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "description": "Synthetic tool",
+                  "name": "Bash",
+                  "parameters": {
+                    "properties": {
+                      "command": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "command"
+                    ],
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "requestId": "agent-e1898fb1-4d0c-46e7-9df9-06e2b23e002f",
+        "requestType": "agent",
+        "userAgent": "antigravity"
+      },
+      "headers": {
+        "Accept-Encoding": [
+          "gzip"
+        ],
+        "Content-Length": [
+          "727"
+        ],
+        "Content-Type": [
+          "application/json"
+        ],
+        "User-Agent": [
+          "antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)"
+        ]
+      }
+    }
+  ],
+  "three_requests_elapsed_ms": 4
+}

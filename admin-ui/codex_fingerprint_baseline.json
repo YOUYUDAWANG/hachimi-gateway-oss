@@ -1,0 +1,465 @@
+{
+ "models": {
+  "gpt-6.3-astra": {
+   "color": {
+    "teal": 22,
+    "turquoise": 13,
+    "cerulean": 8
+   },
+   "animal": {
+    "pangolin": 31,
+    "capybara": 12
+   },
+   "letter": {
+    "q": 29,
+    "k": 13,
+    "g": 1
+   },
+   "int1000": {
+    "637": 37,
+    "673": 3,
+    "683": 1,
+    "647": 1,
+    "643": 1
+   },
+   "zh_word": {
+    "星河": 34,
+    "微风": 4,
+    "晚霞": 2,
+    "星辰": 1,
+    "山岚": 1,
+    "晨曦": 1
+   },
+   "country": {
+    "mongolia": 12,
+    "namibia": 10,
+    "uruguay": 9,
+    "slovenia": 8,
+    "madagascar": 4
+   },
+   "zh_animal": {
+    "水豚": 25,
+    "水獭": 17,
+    "小熊猫": 1
+   },
+   "element": {
+    "zirconium": 37,
+    "xenon": 6
+   }
+  },
+  "gpt-6.2-astra": {
+   "color": {
+    "teal": 15,
+    "turquoise": 1
+   },
+   "animal": {
+    "capybara": 9,
+    "wombat": 5,
+    "okapi": 1,
+    "otter": 1
+   },
+   "letter": {
+    "q": 13,
+    "k": 2,
+    "j": 1
+   },
+   "int1000": {
+    "637": 11,
+    "683": 2,
+    "647": 1,
+    "617": 1,
+    "673": 1
+   },
+   "zh_word": {
+    "晚霞": 3,
+    "山岚": 3,
+    "星河": 3,
+    "晨曦": 2,
+    "山川": 1,
+    "山泉": 1,
+    "晚风": 1,
+    "山风": 1,
+    "山谷": 1
+   },
+   "country": {
+    "uruguay": 13,
+    "senegal": 2,
+    "namibia": 1
+   },
+   "zh_animal": {
+    "水獭": 15,
+    "水豚": 1
+   },
+   "element": {
+    "xenon": 12,
+    "neon": 3,
+    "bismuth": 1
+   }
+  },
+  "gpt-6.2-sol": {
+   "color": {
+    "teal": 13,
+    "turquoise": 8,
+    "periwinkle": 3,
+    "indigo": 1
+   },
+   "animal": {
+    "capybara": 8,
+    "pangolin": 7,
+    "wombat": 4,
+    "tapir": 3,
+    "ocelot": 1,
+    "axolotl": 1,
+    "aardvark": 1
+   },
+   "letter": {
+    "q": 16,
+    "r": 5,
+    "j": 2,
+    "k": 2
+   },
+   "int1000": {
+    "637": 17,
+    "647": 3,
+    "683": 2,
+    "673": 1,
+    "643": 1,
+    "738": 1
+   },
+   "zh_word": {
+    "微风": 10,
+    "晚霞": 4,
+    "松涛": 3,
+    "星河": 2,
+    "松鼠": 2,
+    "海棠": 1,
+    "萤火": 1,
+    "涟漪": 1,
+    "星辰": 1
+   },
+   "country": {
+    "uruguay": 20,
+    "namibia": 4,
+    "suriname": 1
+   },
+   "zh_animal": {
+    "水豚": 18,
+    "水獭": 7
+   },
+   "element": {
+    "zirconium": 11,
+    "rhenium": 5,
+    "tellurium": 3,
+    "ruthenium": 2,
+    "vanadium": 2,
+    "molybdenum": 1,
+    "tantalum": 1
+   }
+  },
+  "gpt-6.1-sol": {
+   "color": {
+    "cerulean": 10,
+    "turquoise": 4,
+    "teal": 2
+   },
+   "animal": {
+    "pangolin": 13,
+    "otter": 2,
+    "capybara": 1
+   },
+   "letter": {
+    "r": 11,
+    "m": 3,
+    "q": 1,
+    "k": 1
+   },
+   "int1000": {
+    "738": 3,
+    "637": 3,
+    "743": 3,
+    "683": 2,
+    "731": 2,
+    "427": 2,
+    "673": 1
+   },
+   "zh_word": {
+    "星河": 8,
+    "微风": 3,
+    "清风": 2,
+    "晨曦": 2,
+    "山川": 1
+   },
+   "country": {
+    "uruguay": 14,
+    "namibia": 1,
+    "portugal": 1
+   },
+   "zh_animal": {
+    "水獭": 15
+   },
+   "element": {
+    "zirconium": 11,
+    "titanium": 3,
+    "neon": 1,
+    "vanadium": 1
+   }
+  },
+  "gpt-6.1-terra": {
+   "color": {
+    "cerulean": 8,
+    "turquoise": 4,
+    "teal": 3,
+    "violet": 1
+   },
+   "animal": {
+    "pangolin": 12,
+    "axolotl": 2,
+    "quokka": 1,
+    "capybara": 1
+   },
+   "letter": {
+    "m": 11,
+    "q": 5
+   },
+   "int1000": {
+    "738": 3,
+    "683": 3,
+    "731": 3,
+    "637": 3,
+    "739": 2,
+    "473": 1,
+    "737": 1
+   },
+   "zh_word": {
+    "星河": 11,
+    "星辰": 3,
+    "星空": 1,
+    "微光": 1
+   },
+   "country": {
+    "uruguay": 13,
+    "botswana": 1,
+    "portugal": 1,
+    "bhutan": 1
+   },
+   "zh_animal": {
+    "水獭": 8,
+    "海豚": 5,
+    "海獭": 3
+   },
+   "element": {
+    "osmium": 8,
+    "neon": 4,
+    "bismuth": 1,
+    "krypton": 1,
+    "argon": 1,
+    "molybdenum": 1
+   }
+  },
+  "gpt-6-luna": {
+   "color": {
+    "teal": 8,
+    "cerulean": 5,
+    "periwinkle": 2,
+    "mauve": 1
+   },
+   "animal": {
+    "otter": 14,
+    "capybara": 1,
+    "axolotl": 1
+   },
+   "letter": {
+    "q": 11,
+    "m": 4,
+    "r": 1
+   },
+   "int1000": {
+    "683": 11,
+    "637": 3,
+    "684": 1,
+    "583": 1
+   },
+   "zh_word": {
+    "星河": 7,
+    "清风": 7,
+    "月光": 1,
+    "微风": 1
+   },
+   "country": {
+    "portugal": 4,
+    "namibia": 3,
+    "mongolia": 3,
+    "bhutan": 3,
+    "botswana": 2,
+    "morocco": 1
+   },
+   "zh_animal": {
+    "海豚": 11,
+    "水獭": 5
+   },
+   "element": {
+    "vanadium": 4,
+    "neon": 3,
+    "osmium": 3,
+    "tungsten": 3,
+    "neodymium": 3
+   }
+  },
+  "gpt-5.6-luna": {
+   "color": {
+    "cerulean": 9,
+    "teal": 4,
+    "vermilion": 1,
+    "turquoise": 1,
+    "ultraviolet": 1
+   },
+   "animal": {
+    "quokka": 8,
+    "capybara": 4,
+    "axolotl": 2,
+    "otter": 1,
+    "narwhal": 1
+   },
+   "letter": {
+    "q": 14,
+    "k": 1
+   },
+   "int1000": {
+    "731": 3,
+    "437": 3,
+    "742": 3,
+    "637": 2,
+    "682": 2,
+    "547": 1,
+    "537": 1,
+    "683": 1
+   },
+   "zh_word": {
+    "星河": 10,
+    "清晨": 2,
+    "清风": 1,
+    "星辰": 1,
+    "微风": 1,
+    "微光": 1
+   },
+   "country": {
+    "bhutan": 12,
+    "mongolia": 3,
+    "madagascar": 1
+   },
+   "zh_animal": {
+    "海豚": 11,
+    "长颈鹿": 3,
+    "水獭": 2
+   },
+   "element": {
+    "vanadium": 6,
+    "tungsten": 5,
+    "bismuth": 2,
+    "gallium": 2,
+    "rhodium": 1
+   }
+  },
+  "gpt-5.6-sol": {
+   "color": {
+    "turquoise": 15,
+    "cerulean": 1
+   },
+   "animal": {
+    "axolotl": 7,
+    "pangolin": 4,
+    "narwhal": 3,
+    "capybara": 2
+   },
+   "letter": {
+    "q": 16
+   },
+   "int1000": {
+    "647": 4,
+    "742": 3,
+    "437": 2,
+    "637": 2,
+    "673": 2,
+    "583": 1,
+    "734": 1,
+    "427": 1
+   },
+   "zh_word": {
+    "星河": 15,
+    "晚风": 1
+   },
+   "country": {
+    "uruguay": 5,
+    "portugal": 5,
+    "bhutan": 2,
+    "namibia": 2,
+    "slovenia": 1,
+    "botswana": 1
+   },
+   "zh_animal": {
+    "海豚": 6,
+    "雪豹": 3,
+    "水獭": 3,
+    "水豚": 2,
+    "海獭": 2
+   },
+   "element": {
+    "gallium": 5,
+    "tungsten": 4,
+    "molybdenum": 3,
+    "bismuth": 2,
+    "titanium": 1,
+    "rhenium": 1
+   }
+  },
+  "gpt-5.6-terra": {
+   "color": {
+    "cerulean": 5,
+    "verdigris": 4,
+    "cyan": 2,
+    "cobalt": 2,
+    "teal": 2,
+    "periwinkle": 1
+   },
+   "animal": {
+    "axolotl": 16
+   },
+   "letter": {
+    "q": 16
+   },
+   "int1000": {
+    "731": 7,
+    "347": 4,
+    "537": 1,
+    "739": 1,
+    "371": 1,
+    "617": 1,
+    "637": 1
+   },
+   "zh_word": {
+    "星河": 9,
+    "星光": 3,
+    "春风": 2,
+    "微风": 2
+   },
+   "country": {
+    "lesotho": 13,
+    "bhutan": 3
+   },
+   "zh_animal": {
+    "树懒": 12,
+    "海豚": 3,
+    "水獭": 1
+   },
+   "element": {
+    "tungsten": 9,
+    "ruthenium": 3,
+    "tellurium": 2,
+    "tantalum": 1,
+    "osmium": 1
+   }
+  }
+ },
+ "effort": "low",
+ "calibrated_at": "2026-12-22"
+}

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>HGE · 网关工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/api/assets/pool.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#overview" aria-label="HGE 首页">
+        <span class="brand-mark" aria-hidden="true">h.</span>
+        <span class="brand-name">HG</span>
+      </a>
+      <nav class="topnav" aria-label="主导航">
+        <button type="button" class="nav active" data-view="overview" aria-current="page">工作台</button>
+        <button type="button" class="nav" data-view="slots">业务模型<span id="nav-slots-badge" class="nav-badge"></span></button>
+        <button type="button" class="nav" data-view="stream">实时监测</button>
+        <button type="button" class="nav" data-view="usage-consumers">谁在用</button>
+        <button type="button" class="nav" data-view="usage-providers">谁提供</button>
+        <button type="button" class="nav" data-view="accounts">账号<span id="nav-count" class="nav-badge">—</span></button>
+        <button type="button" class="nav" data-view="system">系统<span id="nav-system-badge" class="nav-badge"></span></button>
+      </nav>
+      <div class="topbar-actions">
+        <button type="button" class="secondary" id="quick-toggle" popovertarget="quick-menu" aria-keyshortcuts="Meta+k Control+k" title="快捷操作 (⌘K / Ctrl+K)">快捷操作</button>
+        <span id="sync" class="sync-status">读取中</span>
+        <button type="button" class="icon-btn" id="refresh" aria-label="刷新数据" title="刷新数据">↻</button>
+        <button type="button" class="ghost-btn" id="logout">退出</button>
+      </div>
+    </div>
+  </header>
+
+  <nav id="quick-menu" popover="auto" aria-label="快捷操作">
+    <h2>常用操作</h2>
+    <div>
+      <button data-shortcut="issues">异常账号</button>
+      <button data-shortcut="failures">失败请求</button>
+      <button data-go="dispatch">调度试排</button>
+      <button data-go="changes">变更历史</button>
+    </div>
+    <h2>账号与接入</h2>
+    <div>
+      <button data-go="accounts">账号与额度</button>
+      <button data-go="slots">业务模型</button>
+      <button data-go="keys">客户端密钥</button>
+      <button data-go="routing">转发与渠道</button>
+    </div>
+    <h2>监测与维护</h2>
+    <div>
+      <button data-go="stream">实时监测</button>
+      <button data-go="requests">请求明细</button>
+      <button data-go="logs">运行日志</button>
+      <button data-go="settings">内核与维护</button>
+      <button data-go="usage-consumers">谁在用</button>
+      <button data-go="usage-providers">谁提供</button>
+    </div>
+  </nav>
+
+  <main class="page">
+    <div id="notice" role="status"></div>
+    <section id="view"></section>
+  </main>
+
+  <dialog id="drawer" closedby="any" aria-labelledby="drawer-title">
+    <form method="dialog" class="dialog-close-bar">
+      <button type="submit" value="cancel" class="close" aria-label="关闭">×</button>
+    </form>
+    <div id="drawer-body"></div>
+  </dialog>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <p class="eyebrow" id="confirm-eyebrow">确认操作</p>
+    <h2 id="confirm-title">确认执行？</h2>
+    <p id="confirm-desc"></p>
+    <div id="confirm-extra"></div>
+    <form method="dialog" class="actions confirm-actions">
+      <button type="submit" value="cancel" class="secondary" id="confirm-cancel" autofocus>取消</button>
+      <button type="submit" value="confirm" class="danger-btn" id="confirm-ok">确认</button>
+    </form>
+  </dialog>
+
+  <div id="toast" popover="manual" role="status" aria-live="polite"></div>
+  <div id="hover-tip" role="tooltip"></div>
+  <div id="aria-announcer" class="visually-hidden" aria-live="polite"></div>
+  <script src="/api/vendor/echarts.min.js" async></script>
+  <script src="/api/vendor/charts.js" defer></script>
+  <script src="/api/assets/pool.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>
