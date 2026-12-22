@@ -24,7 +24,6 @@ import quota_entities
 import unified_usage
 
 SCHEMA_VERSION = "hg.external_quotas.v1"
-JST = dt.timezone(dt.timedelta(hours=9))
 
 ALLOWED_SOURCES = ("cockpit", "magpie", "t3_pool", "kettu")
 SOURCE_LABELS = {
@@ -739,7 +738,7 @@ def _reconcile_window(win: str, win_lbl: str, kind: str, items: list[dict[str, A
                 recon = "diverged_by_sample_time"
                 parts = []
                 for s_name, val, t_ms, u in nums:
-                    hhmm = dt.datetime.fromtimestamp(t_ms / 1000.0, tz=JST).strftime("%H:%M") if t_ms else "?"
+                    hhmm = dt.datetime.fromtimestamp(t_ms / 1000.0).strftime("%H:%M") if t_ms else "?"
                     parts.append(f"{SOURCE_LABELS.get(s_name, s_name)}({hhmm})={val:g}{u}")
                 recon_note = f"{' vs '.join(parts)}（采样时差，采用更新的 {primary['source_label']}）"
             else:

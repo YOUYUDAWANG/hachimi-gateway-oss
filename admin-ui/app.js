@@ -68,8 +68,8 @@ const tokRate = v => Number.isFinite(v) && v > 0 ? `${Math.round(v)} tok/s` : '�
 const money = n => Number.isFinite(n) ? (n > 0 && n < 0.005 ? '< $0.01' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })) : '未计价';
 const tip = text => `<span class="tip" tabindex="0" role="img" aria-label="${esc(text)}" data-tip="${esc(text)}">?</span>`;
 const truncate = (s, max = 64) => { const str = String(s || '').trim(); return str.length > max ? str.slice(0, max - 1) + '…' : str; };
-const clock = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit' });
-const clockSec = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const clock = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+const clockSec = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const tokShort = n => {
   const v = Number(n || 0);
   if (v >= 1000000) return (v / 1000000).toFixed(v >= 10000000 ? 1 : 2) + 'M';
@@ -78,7 +78,7 @@ const tokShort = n => {
 };
 const secShort = n => !Number.isFinite(n) ? '—' : n < 1000 ? `${Math.round(n)}ms` : n < 10000 ? `${(n / 1000).toFixed(1)} 秒` : `${Math.round(n / 1000)} 秒`;
 const usdMicro = n => !Number.isFinite(n) ? '—' : n === 0 ? '$0' : n < 0.001 ? '<$0.001' : n < 1 ? '$' + n.toFixed(3) : '$' + n.toFixed(2);
-const date = at => at ? new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Tokyo', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(at)) : '—';
+const date = at => at ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(at)) : '—';
 const daysLabel = d => d === 1 ? '24 小时' : d === 30 ? '30 天' : '7 天';
 const formatBytes = b => !Number.isFinite(b) || b < 0 ? '未知' : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 const syncAgo = at => { if (!at) return '从未同步'; const m = Math.max(0, Math.round((Date.now() - at) / 60000)); return m < 1 ? '刚刚' : m < 60 ? `${m} 分钟前` : m < 2880 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`; };
@@ -766,7 +766,7 @@ function modelImpactHtml(model) {
     ${r?.direct_count ? `<p>直调应用：${impactSources(r, 'direct')}</p>` : ''}
     ${r?.slots_count ? `<p>历史槽位：${impactSources(r, 'slots')}</p>` : ''}
     ${impactError ? `<p class="warning">历史刷新失败${d ? '，显示上次结果' : ''} <button type="button" class="text-btn" data-retry-impact="1">重试</button></p>` : ''}
-    ${d ? `<small>截至 ${esc(date(d.generated_at))} JST · 含失败${notes.length ? ' · ' + notes.join(' · ') : ''}</small>` : ''}
+    ${d ? `<small>截至 ${esc(date(d.generated_at))} · 含失败${notes.length ? ' · ' + notes.join(' · ') : ''}</small>` : ''}
   </section>`;
 }
 
@@ -1136,7 +1136,7 @@ function recoveryTimeline(accounts) {
   rows.sort((a, b) => a.at - b.at);
   const line = r => `<div class="desk-line"><time class="mono" datetime="${new Date(r.at).toISOString()}">${date(r.at)}</time>
     <div><button type="button" class="text-btn" data-account="${esc(r.id)}">${esc(r.name)}</button><div class="hrow-sub">${esc(r.text)}</div></div></div>`;
-  return `<section><div class="section-head"><h2>额度恢复时间线 <small>· HG / JST</small></h2></div>
+  return `<section><div class="section-head"><h2>额度恢复时间线</h2></div>
     <p class="hrow-sub">按窗口列出，重置不代表整号恢复${pending ? ` · ${pending} 项时间待确认` : ''}</p>
     ${rows.slice(0, 4).map(line).join('') || '<div class="empty">暂无已知的重置或重试时间</div>'}
     ${rows.length > 4 ? `<details id="recovery-more"><summary>还有 ${rows.length - 4} 项</summary>${rows.slice(4).map(line).join('')}</details>` : ''}</section>`;
@@ -1683,8 +1683,8 @@ function streamTableHtml(events, compactMode = false) {
 }
 
 function readStatus(error, busy, at, hasData, retryId) {
-  if (error) return `<div class="read-status warning" role="status"><span>${esc(error)}${hasData ? ' · 显示上次结果' : ' · 尚无结果'}${at ? '（' + esc(clockSec(at)) + ' JST）' : ''}</span><button class="text-btn" type="button" id="${retryId}">重试</button></div>`;
-  if (at && hasData) return `<p class="read-status muted">读取于 ${esc(clockSec(at))} JST${busy ? ' · 正在刷新…' : ''}</p>`;
+  if (error) return `<div class="read-status warning" role="status"><span>${esc(error)}${hasData ? ' · 显示上次结果' : ' · 尚无结果'}${at ? '（' + esc(clockSec(at)) + '）' : ''}</span><button class="text-btn" type="button" id="${retryId}">重试</button></div>`;
+  if (at && hasData) return `<p class="read-status muted">读取于 ${esc(clockSec(at))}${busy ? ' · 正在刷新…' : ''}</p>`;
   return '';
 }
 function streamView() {
@@ -1821,7 +1821,7 @@ function kuFormatBucketLabel(d, bucket) {
   if (d?.bucket_mode === 'hour') {
     const dt = new Date(Number(bucket));
     if (!Number.isNaN(dt.getTime())) {
-      return dt.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit' });
+      return dt.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
     }
   }
   return String(bucket || '');
@@ -2131,7 +2131,7 @@ function kuRhythmHtml(d) {
   return `<section class="ku-card ku-span-4 ku-tod" aria-label="24 小时节律">
     <header class="ku-card-head">
       <div class="ku-card-title"><h3>24 小时节律</h3></div>
-      <span class="ku-meta">东京时间 · ${esc(winLabels[unifiedWindow] || '7 天')}</span>
+      <span class="ku-meta">${esc(winLabels[unifiedWindow] || '7 天')}</span>
     </header>
     ${totalTok > 0 ? `<div class="ku-tod-plot">
       <div class="ku-tod-bars">
@@ -2180,7 +2180,7 @@ function consumersView() {
   const hierBody = cSubTab === 'activity'
     ? `<div class="chart-split">
         <div>${d.heatmap ? `<div class="kpi-sub">近 13 周活跃热力 · 连续 ${d.heatmap.streak_days || 0} 天 · 日均 ${tokens(d.heatmap.daily_avg_tokens)}</div><div class="chart-canvas chart-md" id="ec-heatmap" role="img" aria-label="近 13 周热力图"></div>` : '<div class="empty">热力数据暂不可用</div>'}</div>
-        <div><div class="kpi-sub">24 小时节律（东京时间）</div><div class="chart-canvas chart-md" id="ec-rhythm" role="img" aria-label="24 小时节律图"></div></div>
+        <div><div class="kpi-sub">24 小时节律</div><div class="chart-canvas chart-md" id="ec-rhythm" role="img" aria-label="24 小时节律图"></div></div>
       </div>`
     : cMode === 'matrix' && lvl.level === 1 ? usageMatrix(d, 'agent')
     : `<div class="chart-canvas chart-lg" id="ec-consumer-hier" role="img" aria-label="消耗层级交互图"></div>
@@ -3064,7 +3064,7 @@ function render() {
   if (moreOpen && $('#recovery-more')) $('#recovery-more').open = true;
   paintDynamicBars();
   mountCharts();
-  $('#notice').innerHTML = (stateError ? `<div class="warning read-status" role="status"><span>${esc(stateError)}${state.observed_at ? '（最后读取 ' + esc(clockSec(state.observed_at)) + ' JST）' : ''}</span><button type="button" class="text-btn" data-retry-state="1">重试</button></div>` : '') +
+  $('#notice').innerHTML = (stateError ? `<div class="warning read-status" role="status"><span>${esc(stateError)}${state.observed_at ? '（最后读取 ' + esc(clockSec(state.observed_at)) + '）' : ''}</span><button type="button" class="text-btn" data-retry-state="1">重试</button></div>` : '') +
     ((state.errors || []).length ? `<div class="warning">${state.errors.map(esc).join('；')}</div>` : '');
   const newWrap = $('#view').querySelector?.('.stream-wrap');
   if (newWrap) newWrap.scrollLeft = tableScrollLeft;
@@ -3219,7 +3219,7 @@ function detail(id, openGrants = false) {
   const cdDetailRows = cds.length ? `<div class="cooldown-list">${cds.map(cd => {
     const scope = cooldownScope(cd);
     const countdown = cooldownCountdown(cd);
-    const recoverAt = Number.isFinite(cd.retry_at) ? `${date(cd.retry_at)} JST` : '';
+    const recoverAt = Number.isFinite(cd.retry_at) ? date(cd.retry_at) : '';
     const timing = [countdown, recoverAt].filter(Boolean).join(' · ');
     return `<div class="cooldown-item">
       <span class="mono">${esc(scope)}</span>

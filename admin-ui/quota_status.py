@@ -6,6 +6,7 @@ scheduling, calendar writes, auth changes, or secret reads.
 """
 from datetime import datetime, timedelta, timezone
 import math
+import os
 import re
 import time
 import urllib.parse
@@ -40,10 +41,17 @@ def _is_account_primary_window(w):
     return True
 
 SCHEMA_VERSION = 'hg.quota.v1'
-DEFAULT_TIMEZONE = 'Asia/Tokyo'
 STALE_AGE_MS = 3600000
 
 _TRANSIENT_REASONS = {'transient_error'}
+
+
+def local_timezone():
+    """IANA name of this machine's timezone, or its UTC offset when the name is unknown."""
+    name = os.environ.get('TZ', '').lstrip(':') or os.path.realpath('/etc/localtime').partition('zoneinfo/')[2]
+    if '/' in name or name == 'UTC':
+        return name
+    return datetime.now().astimezone().strftime('%z')
 
 
 def _iso(ms):
@@ -1047,7 +1055,7 @@ def build_report(snap, now_ms=None, provider_filter='', include_disabled=False, 
         'schema_version': SCHEMA_VERSION,
         'generated_at': _iso(now),
         'generated_at_ms': now,
-        'timezone': DEFAULT_TIMEZONE,
+        'timezone': local_timezone(),
         'filters': {
             'provider': pf or None,
             'include_disabled': bool(include_disabled),

@@ -22,7 +22,10 @@ import host_telemetry
 import insights
 from read_remote import format_account_label, load_account_notes, opaque
 
-JST = dt.timezone(dt.timedelta(hours=9))
+# Days and hours follow this machine's timezone (or the standard TZ variable). They are derived from
+# timestamp_ms on read, so stored day_jst values from older versions never affect results.
+LOCAL_DAY_SQL = "date(timestamp_ms / 1000, 'unixepoch', 'localtime')"
+LOCAL_HOUR_SQL = "CAST(strftime('%H', timestamp_ms / 1000, 'unixepoch', 'localtime') AS INTEGER)"
 UNIFIED_LOCK = threading.Lock()
 CACHE_VERSION = 0
 UNIFIED_CACHE: dict[tuple[str, ...], tuple[float, dict]] = {}
@@ -836,7 +839,7 @@ def ingest_batch(payload: dict) -> dict:
         request_id = _clean_str(ev.get("request_id"), 128)
         upstream_host = _clean_str(ev.get("upstream_host"), 128)
         event_key = _make_event_key(device_id, ev, ts_ms, agent, model, inp, out, cr, cw)
-        day_jst = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=JST).strftime("%Y-%m-%d")
+        day_jst = dt.datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d")
         hour_ms = (ts_ms // 3600000) * 3600000
         cleaned.append({
             "event_key": event_key, "device_id": device_id, "timestamp_ms": ts_ms,
@@ -1016,11 +1019,11 @@ def ingest_batch(payload: dict) -> dict:
 def _window_bounds(window: str, now_ms: int) -> tuple[int, str, str]:
     """Return (since_ms, normalized_window, bucket_mode: 'hour'|'day').
 
-    Calendar-day windows (today/7d/30d/90d) align to JST midnight to match Magpie.
+    Calendar-day windows (today/7d/30d/90d) align to local midnight.
     """
     w = (window or "7d").strip().lower()
-    now_jst = dt.datetime.fromtimestamp(now_ms / 1000.0, tz=JST)
-    today_start = now_jst.replace(hour=0, minute=0, second=0, microsecond=0)
+    # Naive local datetimes keep midnight correct across daylight saving changes.
+    today_start = dt.datetime.fromtimestamp(now_ms / 1000.0).replace(hour=0, minute=0, second=0, microsecond=0)
     if w == "today":
         return int(today_start.timestamp() * 1000), "today", "hour"
     if w in ("1d", "24h"):
@@ -1286,15 +1289,14 @@ def _fold_hg_gateway(since_ms: int, now_ms: int, bucket_mode: str, provider_filt
         bucket_expr = (
             "(timestamp_ms / 3600000) * 3600000"
             if bucket_mode == "hour"
-            else "date((timestamp_ms / 1000) + 32400, 'unixepoch')"
+            else LOCAL_DAY_SQL
         )
-        hour_jst_expr = "CAST(strftime('%H', (timestamp_ms / 1000) + 32400, 'unixepoch') AS INTEGER)"
         path_expr = "COALESCE(path, '')" if "path" in cols else "''"
         ua_expr = "COALESCE(user_agent, '')" if "user_agent" in cols else "''"
         q = f"""
             SELECT
                 {bucket_expr} AS bucket,
-                {hour_jst_expr} AS hour_jst,
+                {LOCAL_HOUR_SQL} AS local_hour,
                 {m_expr} AS eff_model,
                 COALESCE(provider, '') AS provider,
                 COALESCE(api_key_hash, '') AS api_key_hash,
@@ -1347,7 +1349,7 @@ def _fold_hg_gateway(since_ms: int, now_ms: int, bucket_mode: str, provider_filt
             args = (req, fail, inp, out, reas, cr, cw, cost, priced_n, ttft_s, ttft_n, spd_t, spd_m)
             _add_acc(summary_acc, *args)
 
-            h_idx = int(r["hour_jst"] or 0) % 24
+            h_idx = int(r["local_hour"] or 0) % 24
             rhythm[h_idx]["tokens"] += tok
             rhythm[h_idx]["requests"] += req
 
@@ -1445,8 +1447,7 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
             params.append(device_filter)
         where_sql = " AND ".join(where)
 
-        bucket_expr = "hour_ms" if bucket_mode == "hour" else "day_jst"
-        hour_jst_expr = "CAST(strftime('%H', (timestamp_ms / 1000) + 32400, 'unixepoch') AS INTEGER)"
+        bucket_expr = "hour_ms" if bucket_mode == "hour" else LOCAL_DAY_SQL
         ext_cols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
         tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in ext_cols else "''"
         model_expr = "COALESCE(NULLIF(served_model, ''), model)"
@@ -1470,7 +1471,7 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
         q = f"""
             SELECT
                 {bucket_expr} AS bucket,
-                {hour_jst_expr} AS hour_jst,
+                {LOCAL_HOUR_SQL} AS local_hour,
                 device_id,
                 agent,
                 {tp_expr} AS task_purpose,
@@ -1533,7 +1534,7 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
 
             _add_acc(summary_acc, *args)
 
-            h_idx = int(r["hour_jst"] or 0) % 24
+            h_idx = int(r["local_hour"] or 0) % 24
             rhythm[h_idx]["tokens"] += tok
             rhythm[h_idx]["requests"] += req
 
@@ -1660,7 +1661,7 @@ def _usage_period_buckets(since_ms: int, end_ms: int, norm_scope: str, provider_
         with insights.source(6) as db:
             cols = {r[1] for r in db.execute("PRAGMA table_info(usage_events)")}
             exprs = _hg_token_sql_exprs(cols)
-            day = "date((timestamp_ms / 1000) + 32400, 'unixepoch')" if by_day else "''"
+            day = LOCAL_DAY_SQL if by_day else "''"
             m = "COALESCE(NULLIF(resolved_model, ''), model)" if "resolved_model" in cols else "model"
             consumer = bool(agent_filter or project_filter)
             if consumer:
@@ -1701,7 +1702,7 @@ def _usage_period_buckets(since_ms: int, end_ms: int, norm_scope: str, provider_
                     params.append(dev_filter)
                 cols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")} if project_filter else set()
                 fields = [
-                    ("day_jst" if by_day else "''", "d"),
+                    (LOCAL_DAY_SQL if by_day else "''", "d"),
                     ("agent" if agent_filter or provider_filter else "''", "agent"),
                     ("COALESCE(provider,'')" if provider_filter else "''", "provider"),
                     ("COALESCE(NULLIF(served_model,''), model)" if model_filter or agent_filter or provider_filter else "''", "eff_model"),
@@ -1727,8 +1728,8 @@ def _usage_period_buckets(since_ms: int, end_ms: int, norm_scope: str, provider_
 def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str, model_filter: str = "",
                      agent_filter: str = "", project_filter: str = "", *, refresh: bool = False) -> dict | None:
     """Compute 91-day (13-week) GitHub-style daily token heatmap, streak, and peak day."""
-    today_jst = dt.datetime.fromtimestamp(now_ms / 1000.0, tz=JST).date()
-    ck = (today_jst, norm_scope, provider_filter, model_filter, agent_filter, project_filter)
+    today = dt.date.fromtimestamp(now_ms / 1000.0)
+    ck = (today, norm_scope, provider_filter, model_filter, agent_filter, project_filter)
     with UNIFIED_LOCK:
         version = CACHE_VERSION
         cached = HEATMAP_CACHE.get(ck)
@@ -1736,9 +1737,9 @@ def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str, model_f
             return cached[1]
 
     # Align start to Monday 12+ weeks ago (total 91..97 days ending today)
-    start_date = today_jst - dt.timedelta(days=90)
+    start_date = today - dt.timedelta(days=90)
     start_date = start_date - dt.timedelta(days=start_date.weekday())
-    since_ms = int(dt.datetime(start_date.year, start_date.month, start_date.day, tzinfo=JST).timestamp() * 1000)
+    since_ms = int(dt.datetime(start_date.year, start_date.month, start_date.day).timestamp() * 1000)
     try:
         daily = _usage_period_buckets(since_ms, now_ms, norm_scope, provider_filter, model_filter,
                                       agent_filter, project_filter, by_day=True)
@@ -1748,7 +1749,7 @@ def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str, model_f
 
     days_list = []
     cur = start_date
-    while cur <= today_jst:
+    while cur <= today:
         ds = cur.isoformat()
         v = daily.get(ds, {"tokens": 0, "requests": 0})
         days_list.append({"date": ds, "weekday": cur.weekday(), "tokens": v["tokens"], "requests": v["requests"]})
@@ -1766,7 +1767,7 @@ def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str, model_f
     for d in reversed(days_list):
         if d["tokens"] > 0:
             streak += 1
-        elif d["date"] == today_jst.isoformat():
+        elif d["date"] == today.isoformat():
             continue
         else:
             break

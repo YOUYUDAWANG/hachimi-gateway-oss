@@ -276,7 +276,7 @@ def snapshot(csrf):
             'endpoint': backend.BASE_URL.rstrip('/') + '/v1',
             'old_endpoint': 'https://cpa.example.org/v1',
             'refresh_seconds': 60,
-            'timezone': 'Asia/Tokyo',
+            'timezone': quota_status.local_timezone(),
             'quota_auto': dict(QUOTA_AUTO),
         },
     )

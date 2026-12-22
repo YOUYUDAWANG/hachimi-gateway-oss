@@ -71,7 +71,7 @@ curl -sS \
 | --- | --- | --- |
 | `schema_version` | string | 固定 `"hg.quota.v1"` |
 | `generated_at` / `generated_at_ms` | string / int | 响应生成时间（UTC ISO-8601 / 毫秒时间戳） |
-| `timezone` | string | 默认展示时区 `"Asia/Tokyo"` |
+| `timezone` | string | 管理台所在电脑的时区，如 `"Asia/Shanghai"` |
 | `filters` | object | 本次生效的过滤条件 `{provider, include_disabled}` |
 | `summary` | object | `{total_entries, by_provider[]}`，按 `canonical_provider` 汇总各状态计数与最早重置时间 |
 | `entries` | array | 每个已接入账号或渠道一条详细记录（按优先级排序：Grok → TRAE → 其他订阅 → API 渠道） |
@@ -145,7 +145,7 @@ curl -sS \
   "schema_version": "hg.quota.v1",
   "generated_at": "2026-12-05T05:10:00Z",
   "generated_at_ms": 1796447400000,
-  "timezone": "Asia/Tokyo",
+  "timezone": "Asia/Shanghai",
   "filters": {"provider": null, "include_disabled": false},
   "summary": {
     "total_entries": 4,

@@ -651,15 +651,15 @@ class UnifiedUsageTests(unittest.TestCase):
         gem_ev = next(e for e in st["events"] if e["model"] == "gemini-3.8-flash-high")
         self.assertEqual(gem_ev["output"], 400)
 
-        # Calendar-day window check (Magpie alignment: 30d starts at today_jst - 29d 00:00 JST)
-        sample_now = int(dt.datetime(2026, 11, 26, 14, 0, 0, tzinfo=unified_usage.JST).timestamp() * 1000)
+        # Calendar-day window check (30d starts at local midnight 29 days ago)
+        sample_now = int(dt.datetime(2026, 11, 26, 14, 0, 0).timestamp() * 1000)
         since_30d, _, _ = unified_usage._window_bounds("30d", sample_now)
-        expected_oct28 = int(dt.datetime(2026, 10, 28, 0, 0, 0, tzinfo=unified_usage.JST).timestamp() * 1000)
+        expected_oct28 = int(dt.datetime(2026, 10, 28, 0, 0, 0).timestamp() * 1000)
         self.assertEqual(since_30d, expected_oct28)
 
     def test_live_flow_combines_gateway_and_external_with_30s_window(self):
-        # Anchor at JST midday so now - 120s never crosses JST midnight when run near 00:00
-        now = int(datetime.datetime(2026, 12, 14, 12, 0, tzinfo=unified_usage.JST).timestamp() * 1000)
+        # Anchor at local midday so now - 120s never crosses midnight when run near 00:00
+        now = int(datetime.datetime(2026, 12, 14, 12, 0).timestamp() * 1000)
         conn = sqlite3.connect(backend.HISTORY_DB)
         conn.execute(
             """INSERT INTO usage_events
@@ -983,7 +983,7 @@ class UnifiedUsageTests(unittest.TestCase):
         self.assertAlmostEqual(flow["decode_tok_per_sec"], 100.0, places=1)
 
     def test_live_flow_merges_inflight_streams_and_deduplicates_on_completion(self):
-        midday_s = datetime.datetime(2026, 12, 14, 12, 0, tzinfo=unified_usage.JST).timestamp()
+        midday_s = datetime.datetime(2026, 12, 14, 12, 0).timestamp()
         p_time = mock.patch.object(unified_usage.time, "time", return_value=midday_s)
         p_time.start()
         self.addCleanup(p_time.stop)
