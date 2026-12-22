@@ -16,7 +16,7 @@ state.client_keys=[{id:'demo-key',alias:'演示密钥',masked_key:'sk-…fake'}]
 state.codex_quality={accounts:{'demo-a':{status:'healthy',guard:{enabled:true},badge:'测试数据',fp_status:'untested',routing_status:'unknown'}}}
 const event=(label,failed=false)=>({ts_ms:now,agent:label,purpose:'演示请求',device:'Studio',provider:'codex',account:'Sample A',model:'gpt-example',resolved_model:'gpt-example',channel:'gateway',input_total:16000,output:200,cache_hit_rate:82.5,duration_ms:1920,ttft_ms:300,tok_per_sec:100,cost_usd:0.005,failed,status_code:failed?429:200})
 const requests=[], pending=[], posts=[]
-let failState=false, failStream=false, failUsage=false, holdStream=false, holdUsage=false, failQuota=false, failHealth=false, holdLogs=false, failLogs=false, failYaml=false
+let holdState=false, customStream=null, customUsage=null, failState=false, failStream=false, failUsage=false, holdStream=false, holdUsage=false, failQuota=false, failHealth=false, holdLogs=false, failLogs=false, failYaml=false
 const usage=(q)=>({window:q.get('window'),scope:q.get('scope'),provider:q.get('provider')||'',generated_at:now,summary:{tokens:q.get('window')==='today'?1024:777777,input:1024,output:200,requests:2,failed:0,estimated_usd:0.5,priced_requests:2},agents:[{id:'local',label:'演示工具',source:'local',tokens:500,requests:2}],providers:[{id:'codex',label:'Codex',tokens:500,requests:2}],accounts:[],models:[],registered_devices:[],devices:[]})
 const fileMap={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/api/assets/pool.js':'pool.js','/api/assets/pool.css':'pool.css','/api/vendor/charts.js':'vendor/charts.js','/api/vendor/echarts.min.js':'vendor/echarts.min.js'}
 ;(async()=>{
@@ -31,9 +31,9 @@ const fileMap={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/ap
  const send=(data,status=200)=>route.fulfill({status,json:data})
  requests.push(p+url.search)
  if(req.method()==='POST'){posts.push({path:p,body:req.postDataJSON()});if(p==='/api/quota/refresh')return send(failQuota?{error:'额度接口暂不可用'}:{ok:true},failQuota?503:200);return send({ok:true})}
- if(p==='/api/state')return failState?send({error:'offline'},503):send(state)
- if(p==='/api/unified-stream'){const payload={events:[event(q.get('q')||q.get('filter')||'all',q.get('filter')==='failed')],pulse:{sample_size:1,success_rate:q.get('filter')==='failed'?0:100,failed:q.get('filter')==='failed'?1:0,slow:0,low_cache:0,low_speed:0},total:1,devices:[{id:'studio',label:'Studio'}],has_more:false};if(holdStream){pending.push({type:'stream',q:q.toString(),release:()=>send(payload)});return}return failStream?send({error:'测试：监测读取失败'},503):send(payload)}
- if(p==='/api/unified-usage'){const payload=usage(q);if(holdUsage){pending.push({type:'usage',q:q.toString(),release:()=>send(payload)});return}return failUsage?send({error:'测试：统计读取失败'},503):send(payload)}
+ if(p==='/api/state'){if(holdState){pending.push({type:'state',q:'',release:()=>send(state)});return}return failState?send({error:'offline'},503):send(state)}
+ if(p==='/api/unified-stream'){if(customStream)return send(customStream(q));const payload={events:[event(q.get('q')||q.get('filter')||'all',q.get('filter')==='failed')],pulse:{sample_size:1,success_rate:q.get('filter')==='failed'?0:100,failed:q.get('filter')==='failed'?1:0,slow:0,low_cache:0,low_speed:0},total:1,devices:[{id:'studio',label:'Studio'}],has_more:false};if(holdStream){pending.push({type:'stream',q:q.toString(),release:()=>send(payload)});return}return failStream?send({error:'测试：监测读取失败'},503):send(payload)}
+ if(p==='/api/unified-usage'){const payload=customUsage?customUsage(q):usage(q);if(holdUsage){pending.push({type:'usage',q:q.toString(),release:()=>send(payload)});return}return failUsage?send({error:'测试：统计读取失败'},503):send(payload)}
  if(p==='/api/slots')return send({slots:[
  {id:'slot/demo-text',system:'演示系统',label:'对话模型',kind:'chat',model:'example-long-model-name-with-fallback',model_available:false,health:'error',health_reason:'主模型暂不可用（演示）',enabled:true,fallbacks:['example-backup'],revision:'fake',stats:{requests_24h:5,failed_24h:2}},
  {id:'slot/demo-ok',system:'演示系统',label:'摘要模型',kind:'chat',model:'example-backup',model_available:true,health:'ok',enabled:true,revision:'fake',stats:{requests_24h:10,last_ok_at:now,last_at:now}}
@@ -177,6 +177,60 @@ const fileMap={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/ap
   failState=false;await page.locator('[data-retry-state]').click();await sleep(350);
   assert.match(await title.innerText(),/\$125/);
   await page.setViewportSize({width:1440,height:920});
+ })
+ await run('matrix totals coverage and unavailable cost are truthful',async()=>{
+  await reset();
+  customUsage=q=>{
+    const all=Array.from({length:30},(_,i)=>({agent_id:'agent:'+i,agent_label:'Demo '+i,provider_id:'chatgpt',provider_label:'ChatGPT',tokens:1000+i,requests:1,cost_usd:0}));
+    const old=all.slice().reverse().slice(0,24);
+    return {window:q.get('window'),scope:q.get('scope'),provider:q.get('provider')||'',generated_at:now,summary:{tokens:30435,input:30435,output:0,requests:30,failed:0,priced_requests:0},agents:all.map(f=>({id:f.agent_id,label:f.agent_label,source:'local',tokens:f.tokens,requests:1})),providers:[{id:'chatgpt',label:'ChatGPT',tokens:30435,requests:30,share:100}],accounts:[{id:'demo',label:'Demo',tokens:30435,requests:30}],models:[],registered_devices:[],devices:[],flows:old,matrix_flows:all,matrix_coverage:{complete:true,shown_edges:30,total_edges:30,shown_tokens:30435,total_tokens:30435,shown_requests:30,total_requests:30}};
+  };
+  await go('usage-consumers');await page.locator('#refresh').click();await sleep(250);await page.locator('[data-cmetric="requests"]').first().click();
+  assert.equal(await page.locator('.mx-sum').evaluateAll(ns=>ns.reduce((n,e)=>n+Number(e.firstChild.textContent),0)),30);
+  await snap('matrix-30-of-30');
+  // Older server can only offer top-24 relations: remaining must visibly be excluded, never understated as total.
+  const full=customUsage;customUsage=q=>{const r=full(q);delete r.matrix_flows;delete r.matrix_coverage;return r};
+  await page.locator('#refresh').click();await sleep(250);assert.match(await page.locator('.mx-note').innerText(),/矩阵覆盖不完整.*24.*30/);
+  await page.locator('[data-cmetric=cost]').first().click();
+  assert.match(await page.locator('.stage').filter({has:page.locator('.mx-note')}).innerText(),/有调用记录，但费用尚未计价/);assert.doesNotMatch(await page.locator('.stage').filter({has:page.locator('.mx-note')}).innerText(),/还没有用量/);
+  customUsage=full;await go('usage-providers');await page.locator('#refresh').click();await sleep(250);await page.locator('[data-cmetric=requests]').first().click();
+  await page.locator('.mx-name[data-pdrill-id]').first().click();await sleep(350);assert.ok(await page.locator('#ec-provider-hier').isVisible());assert.ok(await page.locator('[data-pmode=matrix]').evaluate(e=>e.disabled && !e.classList.contains('active')));assert.match(await page.locator('[data-pmode=treemap]').getAttribute('class'),/active/);
+  await page.locator('[data-pdrill-reset]').click();await sleep(250);assert.ok(await page.locator('.mx').isVisible());assert.match(await page.locator('[data-pmode=matrix]').getAttribute('class'),/active/);
+  await go('usage-consumers');await page.locator('[data-cdrill-cat="coding"].drill-button').click();await sleep(150);assert.ok(await page.locator('#ec-consumer-hier').isVisible());assert.ok(await page.locator('[data-cmode=matrix]').evaluate(e=>e.disabled&&!e.classList.contains('active')));assert.match(await page.locator('[data-cmode=treemap]').getAttribute('class'),/active/);
+  customUsage=null;
+ })
+ await run('stream coverage offers older cursor and resets on filters',async()=>{
+  await reset();customStream=q=>{
+    const before=q.get('before'), failed=q.get('filter')==='failed';
+    return {events:before?[event('older',failed)]:[],pulse:{sample_size:10,failed:0,success_rate:100},total:before?1:0,devices:[],has_more:false,
+      coverage:{truncated:!before,counts_are_partial:!before,scan_limit_per_source:300,next_before:before?null:'opaque-older-token',unread_sources:[]}};
+  }
+  await go('stream');await page.locator('[data-sfilter=failed]').click();await sleep(250);
+  assert.match(await page.locator('#view').innerText(),/片段暂无匹配记录|片段没有匹配记录/);assert.match(await page.locator('#view').innerText(),/不是完整历史总数/);assert.ok(await page.locator('#stream-older').isEnabled());
+  await page.locator('#stream-older').click();await sleep(220);assert.match(await page.locator('.stream-table tbody').innerText(),/older/);assert.ok(await page.locator('#stream-head').isEnabled());
+  assert.ok(requests.some(x=>x.includes('before=opaque-older-token')));
+  const count=requests.filter(x=>x.startsWith('/api/unified-stream?')).length;
+  await page.evaluate(()=>load(true,true));await sleep(200);assert.equal(requests.filter(x=>x.startsWith('/api/unified-stream?')).length,count);
+  await page.locator('#stream-search').fill('test');await sleep(400);assert.ok(!requests.filter(x=>x.startsWith('/api/unified-stream?')).at(-1).includes('before='));
+  customStream=null;
+ })
+ await run('slow initial dashboard can stop retry and time out',async()=>{
+  await reset();holdState=true;await page.goto('http://hg.test/');
+  const first=await wait(()=>pending.find(x=>x.type==='state'),'missing blocked state request');
+  assert.equal(await page.locator('h1').innerText(),'工作台');
+  assert.ok(await page.locator('#cancel-state-read').isVisible());
+  await snap('initial-loading-visible');
+  await page.locator('#cancel-state-read').click();await sleep(100);
+  assert.match(await page.locator('#notice').innerText(),/停止等待/);assert.ok(await page.locator('#refresh').isEnabled());
+  holdState=false;await page.locator('[data-retry-state]').click();await page.locator('.desk-summary').waitFor();await sleep(100);
+  try{await first.release()}catch{}
+  // Drive only the browser clock; no 15-second real pause or production calls.
+  await page.clock.install();holdState=true;await page.goto('http://hg.test/');
+  await page.locator('#cancel-state-read').waitFor();
+  await page.clock.fastForward(15500);
+  await page.locator('[data-retry-state]').waitFor();assert.match(await page.locator('#notice').innerText(),/读取超时/);assert.ok(await page.locator('#refresh').isEnabled());
+  await snap('initial-timeout-retry');
+  holdState=false;await page.locator('[data-retry-state]').click();await page.locator('.desk-summary').waitFor();
  })
  if(!selected && errors.length) results.push({name:'page errors',ok:false,reason:errors.join('; ')})
  console.log(JSON.stringify({checked,results,errors,posts,shots},null,2))

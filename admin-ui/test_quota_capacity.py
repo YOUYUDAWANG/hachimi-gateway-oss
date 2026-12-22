@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import domain
 import quota_capacity
 
 
@@ -66,8 +67,8 @@ class QuotaCapacityTests(unittest.TestCase):
             {'id': 'a1', 'provider': 'codex', 'name': 'codex-1.json', 'auth_index': 'idx1', 'enabled': True},
         ]
         quotas = [
-            {'account_id': 'a1', 'window': 'five_hour', 'remaining': 50.0},
-            {'account_id': 'a1', 'window': 'weekly', 'remaining': 80.0},
+            {'account_id': 'a1', 'window': 'five_hour', 'remaining': 50.0, 'observed_at': now - 1000, 'reset_at': now + 10_000_000},
+            {'account_id': 'a1', 'window': 'weekly', 'remaining': 80.0, 'observed_at': now - 1000, 'reset_at': now + 500_000_000},
         ]
         # Five-hour cycle: 100% -> 50% (delta = 50%), spent $9.00 -> full ≈ $18.00, remaining ≈ $9.00
         # Weekly cycle:    100% -> 90% (delta = 10%), spent $9.00 -> full ≈ $90.00, remaining ≈ $72.00
@@ -133,7 +134,8 @@ class QuotaCapacityTests(unittest.TestCase):
         led.commit()
         led.close()
         report = quota_capacity.build_quota_capacity(
-            [account], quotas=[dict(account_id='c1', window='five_hour', remaining=80)],
+            [account], quotas=[dict(account_id='c1', window='five_hour', remaining=80,
+                                   observed_at=now - 1000, reset_at=now + 900000)],
             usage_db_path=self.db_path, now_ms=now)
         windows = report['accounts']['c1']['windows']
         # r1 + r2 = $10 spent for a 20% drop.
@@ -241,6 +243,101 @@ class QuotaCapacityTests(unittest.TestCase):
         w7 = rep['accounts']['a1']['windows']['weekly']
         self.assertAlmostEqual(w7['full_usd'], 100.0, places=2)
         self.assertEqual(w7['sample_cycles'], 1)
+
+    NOW = 1_800_000_000_000
+
+    def seed_quota(self, readings=(100, 80), aid='a', provider='codex', polled=False):
+        reset = self.NOW + 900_000
+        if polled:
+            with sqlite3.connect(self.db_path.with_name('observations.sqlite')) as obs:
+                obs.execute('CREATE TABLE observations (id TEXT, account_id TEXT, at INTEGER, data TEXT)')
+                for i, remaining in enumerate(readings):
+                    obs.execute('INSERT INTO observations VALUES (?,?,?,?)', (str(i), aid, self.NOW - 10_000 + i * 3000,
+                        json.dumps(dict(window='weekly', remaining=remaining, reset_at=reset))))
+        else:
+            for i, remaining in enumerate(readings):
+                self.con.execute("INSERT INTO hge_header_observations VALUES (?,?,?,'codex_main',?,?,?,'pro')",
+                                 (f'{aid}-{i}', aid, 'weekly', remaining, reset, self.NOW - 10_000 + i * 3000))
+        for offset in (-10000, -8000, -7000, -3900):
+            self.con.execute("""INSERT INTO usage_events(timestamp_ms,model,auth_file_snapshot,input_tokens,total_tokens)
+                             VALUES (?,'gpt-6.3-astra',?,1000000,1000000)""", (self.NOW + offset, aid + '.json'))
+        self.con.commit()
+        return dict(id=aid, provider=provider, name=aid + '.json')
+
+    def current(self, **overrides):
+        q = dict(account_id='a', window='weekly', remaining=80, observed_at=self.NOW - 1000,
+                 reset_at=self.NOW + 900_000)
+        return dict(q, **overrides)
+
+    def report(self, accounts, quotas=()):
+        return quota_capacity.build_quota_capacity(accounts, [domain.decorate(q, self.NOW) for q in quotas],
+                                                   self.db_path, self.NOW)
+
+    def test_stale_invalid_or_unknown_remainder_is_not_estimated(self):
+        a = self.seed_quota()
+        for quota in (None, self.current(observed_at=self.NOW - 3_600_001),
+                      self.current(reset_at=self.NOW), self.current(observed_at=self.NOW + 1),
+                      self.current(observed_at=None), self.current(remaining=None),
+                      self.current(remaining=True), self.current(remaining=float('nan')),
+                      self.current(remaining=float('inf')), self.current(remaining=-1),
+                      self.current(remaining=101), self.current(placeholder=True)):
+            with self.subTest(quota=quota):
+                w = self.report([a], [quota] if quota else [])['accounts']['a']['windows']['weekly']
+                self.assertEqual(w['full_usd'], 20)
+                for field in ('remaining_pct', 'remaining_usd', 'remaining_tokens'):
+                    self.assertIsNone(w[field])
+
+    def test_recent_shared_reading_wins_over_scopes_and_old_readings(self):
+        a = self.seed_quota()
+        shared = self.current(scope='codex_main')
+        scoped = self.current(scope='opus', observed_at=self.NOW - 500, remaining=10)
+        older = self.current(window='seven_day', observed_at=self.NOW - 2000, remaining=10)
+        newer_unknown = self.current(remaining=None, observed_at=self.NOW - 100)
+        for readings, expected in (([shared, scoped, older], 80), ([older, scoped, shared], 80),
+                                   ([scoped], None), ([newer_unknown, shared], None)):
+            with self.subTest(readings=readings):
+                w = self.report([a], readings)['accounts']['a']['windows']['weekly']
+                self.assertEqual(w['remaining_pct'], expected)
+
+    def test_pool_distinguishes_zero_partial_and_no_readings(self):
+        a = self.seed_quota()
+        b = self.seed_quota(aid='b')
+        c = dict(id='c', name='c.json', provider='codex')
+        disabled = dict(id='d', name='d.json', provider='codex', enabled=False)
+        apikey = dict(id='e', name='e.json', provider='codex', kind='api_key')
+        a_zero, b_zero = self.current(remaining=0), self.current(account_id='b', remaining=0)
+        for accounts, quotas, expected in (
+                ([a, b], [], (None, None, 0, 2)),
+                ([a, b], [a_zero], (None, 0, 1, 2)),
+                ([a, b, c], [a_zero, b_zero], (None, 0, 2, 3)),
+                ([a, b, disabled, apikey], [a_zero, b_zero], (0, 0, 2, 2))):
+            with self.subTest(quotas=quotas, accounts=accounts):
+                ps = self.report(accounts, quotas)['pool_summary']['codex']
+                self.assertEqual(ps['weekly_accounts'], 2)
+                self.assertEqual(ps['weekly_full_usd'], 40)
+                self.assertEqual(tuple(ps[k] for k in ('weekly_remaining_usd', 'weekly_known_remaining_usd',
+                                                       'weekly_remaining_accounts', 'eligible_accounts')), expected)
+
+    def test_header_and_polled_rebounds_are_not_consumption(self):
+        a, b = self.seed_quota((50, 100, 90)), self.seed_quota((50, 100, 90), aid='b', provider='claude', polled=True)
+        self.assertEqual(self.report([a, b])['accounts'], {})
+
+    def test_chronological_endpoints_bound_usage_even_with_small_rounding_jitter(self):
+        a = self.seed_quota((99.5, 100, 80, 80.25))
+        c = self.report([a])['accounts']['a']['windows']['weekly']['cycles'][0]
+        self.assertEqual((c['t_min_ms'], c['t_max_ms']), (self.NOW - 10_000, self.NOW - 1000))
+        self.assertEqual((c['events'], c['spent_usd'], c['delta_pct']), (3, 6, 19.2))
+        self.assertEqual(c['full_usd'], 31.17)
+
+    def test_gateway_match_is_one_to_one_and_unmatched_events_stay_in_interval(self):
+        def event(timestamp, model='model'):
+            return timestamp, model, 5, 0, 0, 7, 12
+        rows = [event(1000), event(80_000)]
+        direct = [event(0), event(1000), event(1010), event(1100), event(80_005),
+                  event(90_000, 'other'), event(90_001)]
+        self.assertEqual(quota_capacity._merge_direct(rows, direct, 0, 90_000), 3)
+        self.assertEqual(rows, [event(1000), event(80_000), event(1010), event(1100), event(90_000, 'other')])
+
 
 if __name__ == '__main__':
     unittest.main()

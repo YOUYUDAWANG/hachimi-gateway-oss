@@ -13,6 +13,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+from domain import decorate, finite
+
 DATA_DIR = Path(os.environ.get('HGE_DATA_DIR', os.path.expanduser('~/.local/share/hge')))
 USAGE_DB_PATH = Path(os.environ.get('HGE_USAGE_DB', str(DATA_DIR / 'usage.sqlite')))
 
@@ -110,51 +112,113 @@ def _direct_events(accounts, path, cutoff, now):
     return events
 
 
-def _polled_cycles(path, account_id, cutoff):
-    """Group polled quota readings by window and reset time.
+WINDOWS = ('five_hour', 'weekly')
+WEEKLY_ALIASES = ('seven_day', 'seven_day_overage_included')
 
-    Providers such as Claude do not put quota in response headers, so the periodic
-    quota poll is the only record of how far each window has dropped.
-    """
+
+def _remaining_lookup(quotas, accounts, now):
+    owners = {a.get('id'): a for a in accounts}
+    providers = {aid: a.get('provider') for aid, a in owners.items()}
+    latest = {}
+    for q in quotas or ():
+        aid, window, scope = q.get('account_id'), q.get('window'), q.get('scope')
+        if not aid or q.get('placeholder') or (scope and not (scope == 'codex_main' and providers.get(aid) == 'codex')):
+            continue
+        norm = 'weekly' if window in WEEKLY_ALIASES else window
+        if norm not in WINDOWS:
+            continue
+        observed = q.get('observed_at')
+        # Canonical window wins when aliases have the same observation time.
+        priority = (observed if finite(observed) else float('-inf'), window == norm)
+        key = (aid, norm)
+        if key not in latest or priority >= latest[key][0]:
+            latest[key] = priority, q
+
+    result = {}
+    for key, (_, q) in latest.items():
+        # Recheck against this report's clock, not the caller's cached decoration.
+        sample = decorate({**q, 'history': []}, now)
+        observed = sample.get('observed_at')
+        if (not q.get('stale') and q.get('valid') is not False and not owners.get(key[0], {}).get('requires_sign_in')
+                and not sample['stale'] and sample['valid'] and 0 < observed <= now):
+            result[key] = sample['remaining']
+    return result
+
+
+def _cycle_rows(readings, now):
+    """Return chronological endpoints of recent, unambiguous downward cycles."""
+    groups = defaultdict(list)
+    for at, remaining, reset, plan in readings:
+        if (finite(at) and finite(reset) and 0 < at <= now and at < reset
+                and finite(remaining) and 0 <= remaining <= 100):
+            # Keep the existing minute bucketing for providers' reset-time jitter.
+            groups[round(reset / 60000) * 60000].append((at, remaining, plan))
+    recent = sorted(groups.items(), key=lambda item: max(p[0] for p in item[1]), reverse=True)[:6]
+    cycles = []
+    for reset, points in recent:
+        points.sort(key=lambda point: point[0])
+        if any((at == prev_at and rem != prev_rem) or rem > prev_rem + 0.5
+               for (prev_at, prev_rem, _), (at, rem, _) in zip(points, points[1:])):
+            # A rebound invalidates the full interval; extrema aren't consumption.
+            continue
+        start, first, _ = points[0]
+        end, last, plan = points[-1]
+        if start < end and first - last >= 5:
+            cycles.append((reset, start, end, first, last, plan))
+    return cycles
+
+
+def _polled_cycles(path, account_id, cutoff, now):
+    """Use periodic quota polls when no gateway headers exist for the window."""
     if not path.is_file():
         return {}
-    groups = defaultdict(list)
+    readings = defaultdict(list)
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
             for at, raw in db.execute(
-                'SELECT at, data FROM observations WHERE account_id = ? AND at >= ? ORDER BY at',
-                (account_id, cutoff),
+                'SELECT at, data FROM observations WHERE account_id = ? AND at >= ? AND at <= ? ORDER BY at',
+                (account_id, cutoff, now),
             ):
-                q = json.loads(raw)
-                remaining, reset = q.get('remaining'), q.get('reset_at')
-                if q.get('window') not in ('five_hour', 'weekly') or q.get('scope'):
+                try:
+                    q = json.loads(raw)
+                except (ValueError, TypeError):
                     continue
-                if not isinstance(remaining, (int, float)) or not isinstance(reset, (int, float)):
+                if not isinstance(q, dict) or q.get('window') not in WINDOWS or q.get('scope') or q.get('placeholder'):
                     continue
-                groups[(q['window'], round(reset / 60000) * 60000)].append((at, float(remaining), q.get('plan')))
-    except (sqlite3.Error, OSError, ValueError, TypeError):
+                readings[q['window']].append((at, q.get('remaining'), q.get('reset_at'), q.get('plan')))
+    except (sqlite3.Error, OSError):
         return {}
-    cycles = defaultdict(list)
-    for (window, reset), points in groups.items():
-        values = [p[1] for p in points]
-        cycles[window].append((reset, points[0][0], points[-1][0], max(values), min(values), len(points), points[-1][2]))
-    return {w: sorted(rows, key=lambda r: r[2], reverse=True)[:6] for w, rows in cycles.items()}
+    return {win: _cycle_rows(rows, now) for win, rows in readings.items()}
+
+
+def _event_signature(row):
+    return (row[1], *(value or 0 for value in row[2:6]))
 
 
 def _merge_direct(rows, direct, start, end):
-    """Recheck late HG arrivals that were missing during ingestion."""
+    """Recheck late HG arrivals, matching each gateway row to at most one direct row."""
     if not direct:
         return 0
     local = defaultdict(list)
-    for ts, model, inp, read, write, out, _ in rows:
-        local[(model, inp or 0, read or 0, write or 0, out or 0)].append(ts)
-    added = 0
-    for row in direct:
-        ts = row[0]
-        if start < ts <= end and not any(abs(ts - t) <= 60000 for t in local.get(row[1:6], ())):
-            rows.append(row)
-            added += 1
-    return added
+    candidates = defaultdict(list)
+    for row in rows:
+        local[_event_signature(row)].append(row[0])
+    for i, row in enumerate(direct):
+        if start < row[0] <= end:
+            candidates[_event_signature(row)].append((row[0], i))
+    unmatched = []
+    for signature, pairs in candidates.items():
+        gateway = sorted(local.get(signature, ()))
+        cursor = 0
+        for timestamp, i in sorted(pairs):
+            while cursor < len(gateway) and gateway[cursor] < timestamp - 60000:
+                cursor += 1
+            if cursor < len(gateway) and gateway[cursor] <= timestamp + 60000:
+                cursor += 1
+            else:
+                unmatched.append(i)
+    rows.extend(direct[i] for i in sorted(unmatched))
+    return len(unmatched)
 
 
 def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None, lookback_days=14):
@@ -165,14 +229,7 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
     db_path = Path(usage_db_path) if usage_db_path else USAGE_DB_PATH
 
     oauth_accounts = [a for a in (accounts or []) if a.get('kind') != 'api_key']
-    rem_lookup = {}  # (aid, win) -> remaining pct
-    for q in (quotas or []):
-        aid = q.get('account_id')
-        w = q.get('window')
-        rem = q.get('remaining')
-        if aid and w and isinstance(rem, (int, float)) and not q.get('placeholder'):
-            norm_w = 'weekly' if w in ('weekly', 'seven_day', 'seven_day_overage_included') else w
-            rem_lookup[(aid, norm_w)] = max(0.0, min(100.0, float(rem)))
+    rem_lookup = _remaining_lookup(quotas, oauth_accounts, now)
 
     out_accounts = {}
     if not db_path.exists() or not oauth_accounts:
@@ -252,40 +309,35 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
 
             acct_windows = {}
             polled = None
-            for win in ('five_hour', 'weekly'):
-                obs_rows = con.execute(
+            for win in WINDOWS:
+                headers = con.execute(
                     """
-                    SELECT CAST(ROUND(reset_at / 60000.0) * 60000 AS INTEGER) AS reset_bucket,
-                           MIN(observed_at) AS t_min,
-                           MAX(observed_at) AS t_max,
-                           MAX(remaining) AS rem_max,
-                           MIN(remaining) AS rem_min,
-                           COUNT(*) AS n_obs,
-                           MAX(plan) AS plan
-                    FROM hge_header_observations
-                    WHERE account_id = ? AND window = ? AND observed_at >= ? AND reset_at IS NOT NULL
-                    GROUP BY reset_bucket
-                    ORDER BY t_max DESC
-                    LIMIT 6
+                    WITH eligible AS (
+                        SELECT observed_at, remaining, reset_at, plan,
+                               CAST(ROUND(reset_at / 60000.0) * 60000 AS INTEGER) AS bucket
+                        FROM hge_header_observations
+                        WHERE account_id = ? AND window = ? AND observed_at BETWEEN ? AND ?
+                          AND reset_at IS NOT NULL AND COALESCE(scope, '') IN ('', 'main', 'codex_main')
+                          AND reset_at > observed_at AND remaining BETWEEN 0 AND 100
+                    ), recent AS (
+                        SELECT bucket FROM eligible GROUP BY bucket ORDER BY MAX(observed_at) DESC LIMIT 6
+                    )
+                    SELECT observed_at, remaining, reset_at, plan
+                    FROM eligible WHERE bucket IN (SELECT bucket FROM recent)
                     """,
-                    (aid, win, cutoff_ms),
+                    (aid, win, cutoff_ms, now),
                 ).fetchall()
-                if not obs_rows:
+                if headers:
+                    obs_rows = _cycle_rows(headers, now)
+                else:
                     if polled is None:
-                        polled = _polled_cycles(db_path.with_name('observations.sqlite'), aid, cutoff_ms)
+                        polled = _polled_cycles(db_path.with_name('observations.sqlite'), aid, cutoff_ms, now)
                     obs_rows = polled.get(win, [])
 
                 cycles = []
-                for reset_bucket, t_min, t_max, rem_max, rem_min, n_obs, plan in obs_rows:
-                    if rem_max is None or rem_min is None:
-                        continue
-                    delta_pct = float(rem_max) - float(rem_min)
-                    if delta_pct < 5.0:
-                        continue
-                    # Strict interval (t_min, t_max] matches the delta from rem_max -> rem_min.
-                    # If t_min == t_max (unlikely with delta >= 5), skip.
-                    if t_max <= t_min:
-                        continue
+                for reset_bucket, t_min, t_max, first_remaining, last_remaining, plan in obs_rows:
+                    delta_pct = first_remaining - last_remaining
+                    # Strict interval (t_min, t_max] covers the chronological net drop.
                     ev_rows = con.execute(
                         f"""
                         SELECT timestamp_ms, {model_expr}, {u_in_expr}, {c_read_expr}, {c_write_expr},
@@ -322,8 +374,8 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
                         't_min_ms': int(t_min),
                         't_max_ms': int(t_max),
                         'plan': plan,
-                        'used_from_pct': round(100.0 - float(rem_max), 1),
-                        'used_to_pct': round(100.0 - float(rem_min), 1),
+                        'used_from_pct': round(100.0 - first_remaining, 1),
+                        'used_to_pct': round(100.0 - last_remaining, 1),
                         'delta_pct': round(delta_pct, 1),
                         'events': len(ev_rows),
                         'direct_events': added,
@@ -387,42 +439,33 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
         if con is not None:
             con.close()
 
-    # Pool-level summary grouped by provider (enabled accounts only)
-    by_prov = defaultdict(lambda: {
-        'five_hour_full_usd': 0.0,
-        'five_hour_remaining_usd': 0.0,
-        'five_hour_accounts': 0,
-        'weekly_full_usd': 0.0,
-        'weekly_remaining_usd': 0.0,
-        'weekly_accounts': 0,
-    })
+    # Full estimates and remaining observations have different coverage.
+    eligible = defaultdict(set)
+    for account in oauth_accounts:
+        if account.get('id') and account.get('enabled', not account.get('disabled')):
+            eligible[account.get('provider') or 'unknown'].add(account['id'])
+    by_prov = defaultdict(lambda: defaultdict(list))
     for entry in out_accounts.values():
-        if not entry['enabled']:
-            continue
-        ps = by_prov[entry['provider'] or 'unknown']
-        w5 = entry['windows'].get('five_hour')
-        if w5:
-            ps['five_hour_full_usd'] += w5['full_usd']
-            if w5['remaining_usd'] is not None:
-                ps['five_hour_remaining_usd'] += w5['remaining_usd']
-            ps['five_hour_accounts'] += 1
-        w7 = entry['windows'].get('weekly')
-        if w7:
-            ps['weekly_full_usd'] += w7['full_usd']
-            if w7['remaining_usd'] is not None:
-                ps['weekly_remaining_usd'] += w7['remaining_usd']
-            ps['weekly_accounts'] += 1
+        if entry['enabled']:
+            for win, value in entry['windows'].items():
+                by_prov[entry['provider'] or 'unknown'][win].append(value)
 
     pool_summary = {}
-    for prov, ps in by_prov.items():
-        pool_summary[prov] = {
-            'five_hour_full_usd': round(ps['five_hour_full_usd'], 2),
-            'five_hour_remaining_usd': round(ps['five_hour_remaining_usd'], 2),
-            'five_hour_accounts': ps['five_hour_accounts'],
-            'weekly_full_usd': round(ps['weekly_full_usd'], 2),
-            'weekly_remaining_usd': round(ps['weekly_remaining_usd'], 2),
-            'weekly_accounts': ps['weekly_accounts'],
-        }
+    for prov, windows in by_prov.items():
+        count = len(eligible[prov])
+        summary = {'eligible_accounts': count}
+        for win in WINDOWS:
+            values = windows.get(win, [])
+            known = [w['remaining_usd'] for w in values if w['remaining_usd'] is not None]
+            subtotal = round(sum(known), 2) if known else None
+            summary.update({
+                f'{win}_full_usd': round(sum(w['full_usd'] for w in values), 2),
+                f'{win}_accounts': len(values),
+                f'{win}_remaining_usd': subtotal if len(known) == count else None,
+                f'{win}_known_remaining_usd': subtotal,
+                f'{win}_remaining_accounts': len(known),
+            })
+        pool_summary[prov] = summary
 
     return {
         'generated_at_ms': now,

@@ -62,6 +62,9 @@ QUOTA_AUTO = {
 }
 LOCK = threading.RLock()
 SNAPSHOT_BUILD = threading.Lock()
+QUOTA_BUILD = threading.Lock()
+QUOTA_CAP_BUILD = threading.Lock()
+QUOTA_BUILD_WAIT_SECONDS = 8
 DASHBOARD_WAKE = threading.Event()
 STATE_VERSION = 0
 MUTATION = threading.Lock()
@@ -115,19 +118,28 @@ def invalidate():
         QUOTA_CAP_CACHE_AT = 0
 
 
-def _quota_capacity_snapshot(accounts, quotas=None, now_ms=None, max_age=30):
+def _quota_capacity_snapshot(accounts, quotas=None, now_ms=None, max_age=30, version=None):
     global QUOTA_CAP_CACHE, QUOTA_CAP_CACHE_AT
     with LOCK:
-        version = STATE_VERSION
-        if QUOTA_CAP_CACHE is not None and time.monotonic() - QUOTA_CAP_CACHE_AT <= max_age:
-            return json.loads(json.dumps(QUOTA_CAP_CACHE))
-    report = quota_capacity.build_quota_capacity(accounts, quotas=quotas, now_ms=now_ms)
-    with LOCK:
-        if version != STATE_VERSION:
-            return report
-        QUOTA_CAP_CACHE = report
-        QUOTA_CAP_CACHE_AT = time.monotonic()
-        return json.loads(json.dumps(QUOTA_CAP_CACHE))
+        input_version = STATE_VERSION if version is None else version
+        value = QUOTA_CAP_CACHE if QUOTA_CAP_CACHE_AT and time.monotonic() - QUOTA_CAP_CACHE_AT <= max_age else None
+    if value is not None:
+        return json.loads(json.dumps(value))
+    if not QUOTA_CAP_BUILD.acquire(timeout=QUOTA_BUILD_WAIT_SECONDS):
+        raise TimeoutError('quota capacity refresh is busy')
+    try:
+        # Cold concurrent readers share a build; the session lock is never held over I/O.
+        with LOCK:
+            value = QUOTA_CAP_CACHE if QUOTA_CAP_CACHE_AT and time.monotonic() - QUOTA_CAP_CACHE_AT <= max_age else None
+        if value is None:
+            value = quota_capacity.build_quota_capacity(accounts, quotas=quotas, now_ms=now_ms)
+            with LOCK:
+                if input_version == STATE_VERSION:
+                    QUOTA_CAP_CACHE = value
+                    QUOTA_CAP_CACHE_AT = time.monotonic()
+    finally:
+        QUOTA_CAP_BUILD.release()
+    return json.loads(json.dumps(value))
 
 
 def _codex_quality_snapshot(accounts, now_ms=None):
@@ -153,8 +165,11 @@ def _raw_snapshot(max_age=30):
     with LOCK:
         value = CACHE if CACHE_AT and time.monotonic() - CACHE_AT < max_age else None
     if value is None:
-        # Keep session checks and readers of the previous snapshot off the build lock.
-        with SNAPSHOT_BUILD:
+        # A cancelled dashboard request must not leave an unbounded queued reader
+        # behind the active build. Timed-out readers retry instead of holding a worker.
+        if not SNAPSHOT_BUILD.acquire(timeout=QUOTA_BUILD_WAIT_SECONDS):
+            raise TimeoutError('dashboard snapshot is busy')
+        try:
             with LOCK:
                 version = STATE_VERSION
                 value = CACHE if CACHE_AT and time.monotonic() - CACHE_AT < max_age else None
@@ -164,17 +179,21 @@ def _raw_snapshot(max_age=30):
                     if version == STATE_VERSION:
                         CACHE = value
                         CACHE_AT = time.monotonic()
+        finally:
+            SNAPSHOT_BUILD.release()
     return json.loads(json.dumps(value))
 
 
 def warm_dashboard():
     while True:
         try:
+            with LOCK:
+                version = STATE_VERSION
             raw = _raw_snapshot(max_age=21)
             now = int(time.time() * 1000)
             quotas = [decorate(q, now) for q in raw.get('quotas') or []]
             accounts = raw.get('accounts') or []
-            _quota_capacity_snapshot(accounts, quotas, now, max_age=20)
+            _quota_capacity_snapshot(accounts, quotas, now, max_age=20, version=version)
             _codex_quality_snapshot(accounts, now)
         except Exception as exc:
             print('Dashboard warmup failed:', type(exc).__name__, flush=True)
@@ -194,13 +213,28 @@ def warm_usage():
 def _quota_snapshot():
     global QUOTA_CACHE, QUOTA_CACHE_AT
     with LOCK:
-        if QUOTA_CACHE is None or time.monotonic() - QUOTA_CACHE_AT > 30:
-            QUOTA_CACHE = backend.quota_snapshot()
-            QUOTA_CACHE_AT = time.monotonic()
-        return json.loads(json.dumps(QUOTA_CACHE))
+        value = QUOTA_CACHE if QUOTA_CACHE_AT and time.monotonic() - QUOTA_CACHE_AT <= 30 else None
+    if value is None:
+        if not QUOTA_BUILD.acquire(timeout=QUOTA_BUILD_WAIT_SECONDS):
+            raise TimeoutError('quota refresh is busy')
+        try:
+            with LOCK:
+                version = STATE_VERSION
+                value = QUOTA_CACHE if QUOTA_CACHE_AT and time.monotonic() - QUOTA_CACHE_AT <= 30 else None
+            if value is None:
+                value = backend.quota_snapshot()
+                with LOCK:
+                    if version == STATE_VERSION:
+                        QUOTA_CACHE = value
+                        QUOTA_CACHE_AT = time.monotonic()
+        finally:
+            QUOTA_BUILD.release()
+    return json.loads(json.dumps(value))
 
 
 def snapshot(csrf):
+    with LOCK:
+        version = STATE_VERSION
     value = _raw_snapshot()
     now_ms = int(time.time() * 1000)
     value['quotas'] = [decorate(q, now_ms) for q in value['quotas']]
@@ -228,7 +262,7 @@ def snapshot(csrf):
     except Exception:
         value['unified_quotas'] = {'schema_version': quota_entities.SCHEMA_VERSION, 'sources': {}, 'cards': [], 'entities': [], 'cross_source_checks': [], 'dispatch_pool': {'state': 'error', 'providers': []}}
     try:
-        value['quota_capacity'] = _quota_capacity_snapshot(value.get('accounts') or [], value.get('quotas') or [], now_ms=now_ms)
+        value['quota_capacity'] = _quota_capacity_snapshot(value.get('accounts') or [], value.get('quotas') or [], now_ms=now_ms, version=version)
     except Exception:
         value['quota_capacity'] = {'generated_at_ms': now_ms, 'lookback_days': 14, 'accounts': {}, 'pool_summary': {}}
     try:
@@ -700,10 +734,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/slots':
                 return self.send(200, slots.list_slots_status())
             if path == '/api/quota-capacity':
+                with LOCK:
+                    version = STATE_VERSION
                 raw = _raw_snapshot()
                 now_ms = int(time.time() * 1000)
                 qs = [decorate(q, now_ms) for q in raw.get('quotas') or []]
-                return self.send(200, _quota_capacity_snapshot(raw.get('accounts') or [], qs, now_ms=now_ms))
+                return self.send(200, _quota_capacity_snapshot(raw.get('accounts') or [], qs, now_ms=now_ms, version=version))
             if path == '/api/codex-quality':
                 raw = _raw_snapshot()
                 return self.send(200, _codex_quality_snapshot(raw.get('accounts') or []))
@@ -725,7 +761,8 @@ class Handler(BaseHTTPRequestHandler):
                 prov = params.get('provider', [''])[0]
                 dev = params.get('device', [''])[0]
                 q = params.get('q', [''])[0]
-                return self.send(200, unified_usage.unified_stream(page=page, page_size=size, filter_mode=fmode, provider=prov, device=dev, q=q))
+                before = params.get('before', [''])[0]
+                return self.send(200, unified_usage.unified_stream(page=page, page_size=size, filter_mode=fmode, provider=prov, device=dev, q=q, before=before))
             if path == '/api/core-update/status':
                 return self.send(200, unified_usage.core_update_status())
             if path == '/api/plugins/status':

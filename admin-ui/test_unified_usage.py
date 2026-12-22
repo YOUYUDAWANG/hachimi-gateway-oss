@@ -358,16 +358,22 @@ class UnifiedUsageTests(unittest.TestCase):
         self.assertEqual(by_label["电商系统"]["sub_tasks"][0]["label"], "选品调研与比价")
 
         self.assertIn("应用甲", by_label)
-        self.assertEqual(by_label["应用甲"]["tokens"], 2500)
+        # 5,500 telemetry tokens are estimates within the 5,000 shared HG budget.
+        self.assertEqual(by_label["应用甲"]["tokens"], 2273)
+        self.assertEqual(by_label["应用甲"]["estimated_attribution_tokens"], 2273)
         self.assertEqual(by_label["应用甲"]["sub_tasks"][0]["label"], "曲绘文案与构图")
 
         self.assertIn("应用乙", by_label)
-        self.assertEqual(by_label["应用乙"]["tokens"], 1500)  # updated in-place from 1000 to 1500
+        self.assertEqual(by_label["应用乙"]["tokens"], 1363)  # updated hint 1500; budget-capped share
         self.assertEqual(by_label["应用乙"]["sub_tasks"][0]["label"], "QQ 群聊")
 
         self.assertIn("外部分享 · 肥", by_label)
         self.assertTrue(by_label["外部分享 · 肥"]["is_external"])
+        self.assertEqual(by_label["外部分享 · 肥"]["tokens"], 1364)
         self.assertNotIn("sub_tasks", by_label["外部分享 · 肥"])
+        for rows in (u["agents"], u["flows"]):
+            self.assertEqual(sum(r["tokens"] for r in rows), 6500)
+            self.assertEqual(sum(r["requests"] for r in rows), 2)
 
         # Real-time unified stream: merges HG gateway + local non-deduped events, enriches shared key via app_breakdown
         st = unified_usage.unified_stream(page=0, page_size=20)

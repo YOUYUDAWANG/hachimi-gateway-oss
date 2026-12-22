@@ -1908,3 +1908,14 @@ button.mx-name:hover { text-decoration: underline; text-underline-offset: 3px; }
   .topnav .nav { position:relative; white-space:nowrap; }
   .topnav .nav-badge.err, .topnav .nav-badge.warn { position:absolute; top:1px; right:2px; white-space:nowrap; line-height:13px; }
 }
+
+/* Initial read has a bounded, actionable waiting state rather than a blank canvas. */
+.initial-state { max-width:440px; padding:22px 0; display:grid; gap:12px; align-items:start; }
+.initial-state h2 { font-size:16px; font-weight:600; }
+.initial-state p { color:var(--muted); }
+.initial-state button { justify-self:start; min-height:44px; }
+.mx-note { margin:0 0 10px; font-size:12px; overflow-wrap:anywhere; }
+.mx-scroll:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.stream-coverage { overflow-wrap:anywhere; }
+.stream-slice-nav { flex-wrap:wrap; gap:8px; }
+.seg-btn:disabled { opacity:.48; cursor:not-allowed; }

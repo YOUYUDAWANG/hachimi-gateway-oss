@@ -3,6 +3,7 @@
 
 let stateError = '', quotaResult = '', quotaFailures = [], quotaFailuresOpen = false, quotaAccountBusy = new Set();
 let state = null, view = 'overview', lastLoad = 0, loading = false, quotaBusy = false, oauth = null, pollTimer = null;
+let stateRequest = null, statePaused = false;
 let insightsData = null, insightsGeneration = 0, insightsError = '', insightDays = 1;
 let unifiedData = null, unifiedLoading = false, unifiedError = '', unifiedWindow = '7d', unifiedScope = 'all', unifiedProvider = '';
 let unifiedKey = '', unifiedPending = '', unifiedGeneration = 0;
@@ -33,6 +34,7 @@ let aliasDraft = { provider: 'antigravity', src: '', dst: '' }, excludedProvider
 let drawerOpener = null;
 let usageSearch = '';
 let streamData = null, streamLoading = false, streamError = '', streamFilter = 'all', streamDevice = '', streamProvider = '', streamQ = '', streamPage = 0, streamLive = true, streamTimer = null;
+let streamBefore = null, streamPreviousSlices = [];
 let slotsData = null, slotsLoading = false, slotsError = '', slotsFilter = 'all';
 let uqMode = 'cards', uqFilter = 'all', uqDrawerTarget = '';
 const slotsProbing = new Set();
@@ -1630,7 +1632,7 @@ function accountRequestsButton(id, resolved = '') {
 }
 
 function streamTableHtml(events, compactMode = false) {
-  if (!events.length) return `<div class="stream-wrap"><div class="empty">${streamError && !streamData ? '未能取得调用记录' : streamLoading || !streamData ? '读取实时调用流…' : '当前筛选条件下暂无调用记录'}</div></div>`;
+  if (!events.length) return `<div class="stream-wrap"><div class="empty">${streamError && !streamData ? '未能取得调用记录' : streamLoading || !streamData ? '读取实时调用流…' : streamData.coverage?.counts_are_partial || streamData.coverage?.truncated ? '此扫描片段暂无匹配记录，不能确认完整历史无记录' : '当前筛选条件下暂无调用记录'}</div></div>`;
   return `<div class="stream-wrap" tabindex="0" role="region" aria-label="全平台实时调用监测流">
     <table class="stream-table">
       <thead><tr>
@@ -1689,17 +1691,20 @@ function streamView() {
   const d = streamData || { events: [], pulse: {}, devices: [], total: 0 };
   const p = d.pulse || {};
   const hasIssue = (p.failed || 0) > 0 || (p.slow || 0) >= 5;
+  const coverage = d.coverage;
+  const partial = Boolean(coverage?.counts_are_partial || coverage?.truncated || coverage?.unread_sources?.length);
+  const historical = Boolean(streamBefore || streamPage > 0);
 
   return `<div class="page-head">
     <h1>实时监测</h1>
     <div class="head-tools">
-      <button type="button" class="live-pill" id="toggle-stream-live"><i class="dot ${streamLive ? '' : 'warn'}"></i>${streamLive ? '自动刷新 (10s)' : '已暂停刷新'}</button>
+      <button type="button" class="live-pill" id="toggle-stream-live" aria-pressed="${streamLive && !historical}" ${historical ? 'disabled title="回到最新即可自动刷新"' : ''}><i class="dot ${streamLive && !historical ? '' : 'warn'}"></i>${historical ? '历史片段 · 刷新暂停' : streamLive ? '自动刷新 (10s)' : '已暂停刷新'}</button>
       <button type="button" class="secondary" id="refresh-stream" ${streamLoading ? 'disabled' : ''}>${streamLoading ? '刷新中…' : '立即刷新'}</button>
     </div>
   </div>
   <div class="pulse-bar">
     <div class="pulse-metrics">
-      <span><i class="dot ${hasIssue ? 'warn' : ''}"></i>近 ${p.sample_size ?? '—'} 次调用</span>
+      <span><i class="dot ${hasIssue ? 'warn' : ''}"></i>所选来源最近 ${p.sample_size ?? '—'} 次调用（异常/搜索筛选前）</span>
       <span>成功率 <b>${Number.isFinite(p.success_rate) && p.sample_size > 0 ? pct(p.success_rate) + '%' : '—'}</b></span>
       <span>失败 <b class="${p.failed ? 's-status-err' : ''}">${p.failed ?? '—'}</b></span>
       <span>慢请求 ≥30s <b class="${p.slow ? 's-dur-warn' : ''}">${p.slow ?? '—'}</b></span>
@@ -1735,12 +1740,18 @@ function streamView() {
     </div>
   </div>
   ${readStatus(streamError, streamLoading, streamReadAt, Boolean(streamData), 'retry-stream')}
+  ${partial ? `<div class="read-status warning stream-coverage" role="status"><span>当前仅统计已扫描片段；匹配数量不是完整历史总数。${coverage?.unread_sources?.length ? '部分来源读取失败。' : ''}</span><button class="text-btn" data-go="requests" type="button">网关历史请求 →</button></div>` : ''}
   ${streamTableHtml(d.events || [], false)}
   <div class="pagination">
     <button type="button" class="secondary" id="stream-prev" ${streamPage <= 0 ? 'disabled' : ''}>上一页</button>
-    <span>第 ${streamPage + 1} 页 · 匹配 ${streamData ? num(d.total) + ' 条' : '待确认'}</span>
+    <span>片段 ${streamPreviousSlices.length+1} · 第 ${streamPage + 1} 页 · ${partial ? '片段内匹配' : '匹配'} ${streamData ? num(d.total) + ' 条' : '待确认'}</span>
     <button type="button" class="secondary" id="stream-next" ${!d.has_more ? 'disabled' : ''}>下一页</button>
-  </div>`;
+  </div>
+  ${streamPreviousSlices.length || coverage?.next_before ? `<div class="pagination stream-slice-nav">
+    <button type="button" class="secondary" id="stream-head" ${!streamBefore && streamPage === 0 ? 'disabled' : ''}>回到最新</button>
+    <button type="button" class="secondary" id="stream-newer" ${!streamPreviousSlices.length ? 'disabled' : ''}>较新片段</button>
+    <button type="button" class="secondary" id="stream-older" ${!coverage?.next_before ? 'disabled' : ''}>搜索更早记录</button>
+  </div>` : ''}`;
 }
 
 function streamDetail(idx, isCompact = false) {
@@ -1870,6 +1881,10 @@ function kuFilterChipsHtml() {
   </div>`;
 }
 
+function attributionNotice(d) {
+  return d.matrix_coverage?.total_estimated_attribution_tokens > 0
+    ? '<p class="read-status muted">部分业务归因是依照实际网关用量上限分配的估算，不是逐请求匹配；总量不重复累加。</p>' : '';
+}
 function kuFiguresHtml(d, isProvider = false) {
   const x = d.summary || {}, cmp = d.comparison || {};
   const daysN = Math.max(1, (d.series || []).length || (unifiedWindow === 'today' || unifiedWindow === '1d' ? 1 : unifiedWindow === '30d' ? 30 : unifiedWindow === '90d' ? 90 : 7));
@@ -2042,6 +2057,7 @@ function kuBreakdownHtml(d, isProvider = false) {
 }
 
 function kuHeatmapHtml(d) {
+  if (!d.heatmap || !Array.isArray(d.heatmap.days)) return `<section class="stage"><h2>近 13 周活跃热力</h2><div class="empty" role="status">热力数据暂不可用，未计算连续活跃天数。</div></section>`;
   const hm = d.heatmap || {};
   const days = hm.days || [];
   const todayStr = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
@@ -2153,6 +2169,7 @@ function consumersView() {
   const devs = d.registered_devices || [];
   const filterDevs = devs.length ? devs.filter(dv => (dv.total_events || 0) > 0).map(dv => ({ device_id: dv.device_id, display_name: dv.display_name || dv.device_id })) : (d.devices || []).filter(dv => dv.id !== 'hg-clients').map(dv => ({ device_id: dv.id, display_name: dv.label }));
   const lvl = getConsumerLevelData(d);
+  const selectedMode = cMode === 'matrix' && lvl.level > 1 ? 'treemap' : cMode;
   const q = usageSearch.trim().toLowerCase();
   const visibleNodes = q ? lvl.nodes.filter(n => [n.label, n.sub, n.badge].join(' ').toLowerCase().includes(q)) : lvl.nodes;
 
@@ -2162,7 +2179,7 @@ function consumersView() {
 
   const hierBody = cSubTab === 'activity'
     ? `<div class="chart-split">
-        <div><div class="kpi-sub">近 13 周活跃热力 · 连续 ${d.heatmap?.streak_days || 0} 天 · 日均 ${tokens(d.heatmap?.daily_avg_tokens)}</div><div class="chart-canvas chart-md" id="ec-heatmap" role="img" aria-label="近 13 周热力图"></div></div>
+        <div>${d.heatmap ? `<div class="kpi-sub">近 13 周活跃热力 · 连续 ${d.heatmap.streak_days || 0} 天 · 日均 ${tokens(d.heatmap.daily_avg_tokens)}</div><div class="chart-canvas chart-md" id="ec-heatmap" role="img" aria-label="近 13 周热力图"></div>` : '<div class="empty">热力数据暂不可用</div>'}</div>
         <div><div class="kpi-sub">24 小时节律（东京时间）</div><div class="chart-canvas chart-md" id="ec-rhythm" role="img" aria-label="24 小时节律图"></div></div>
       </div>`
     : cMode === 'matrix' && lvl.level === 1 ? usageMatrix(d, 'agent')
@@ -2189,6 +2206,7 @@ function consumersView() {
 
   ${kuFilterChipsHtml()}
   ${readStatus(unifiedError, unifiedLoading, d.generated_at, true, 'retry-insights')}
+  ${attributionNotice(d)}
   <div class="kpi-strip">
     <div class="kpi-item">
       <div class="kpi-label">总消耗 Token ${deltaTag(cmp.tokens_delta_pct)}</div>
@@ -2212,10 +2230,10 @@ function consumersView() {
       <div class="stage-bar">
         <div class="crumbs">${crumbs.join('')}</div>
         <div class="head-tools">
-          <div class="seg" role="tablist" aria-label="图表视图">
-            <button type="button" class="seg-btn ${cSubTab !== 'activity' && cMode === 'matrix' ? 'active' : ''}" data-cmode="matrix">对照表</button>
-            <button type="button" class="seg-btn ${cSubTab !== 'activity' && cMode === 'treemap' ? 'active' : ''}" data-cmode="treemap">矩形图</button>
-            <button type="button" class="seg-btn ${cSubTab !== 'activity' && cMode === 'sunburst' ? 'active' : ''}" data-cmode="sunburst">旭日图</button>
+          <div class="seg" role="group" aria-label="图表视图">
+            <button type="button" class="seg-btn ${cSubTab !== 'activity' && selectedMode === 'matrix' ? 'active' : ''}" data-cmode="matrix" aria-pressed="${lvl.level === 1 && selectedMode === 'matrix'}" ${lvl.level > 1 ? 'disabled title="返回全部消耗查看对照表"' : ''}>对照表</button>
+            <button type="button" class="seg-btn ${cSubTab !== 'activity' && selectedMode === 'treemap' ? 'active' : ''}" data-cmode="treemap" aria-pressed="${selectedMode === 'treemap'}">矩形图</button>
+            <button type="button" class="seg-btn ${cSubTab !== 'activity' && selectedMode === 'sunburst' ? 'active' : ''}" data-cmode="sunburst" aria-pressed="${selectedMode === 'sunburst'}">旭日图</button>
           </div>
         </div>
       </div>
@@ -2281,11 +2299,23 @@ function consumersView() {
 // --- 用量对照表：行是主角，列是另一侧，底色深浅表示多少 ---
 function usageMatrix(d, rowKey, rowMax = 8, colMax = 6) {
   const colKey = rowKey === 'agent' ? 'provider' : 'agent';
-  const value = f => chartMetric === 'cost' ? f.cost_usd || 0 : chartMetric === 'requests' ? f.requests || 0 : f.tokens || 0;
+  const flows = Array.isArray(d.matrix_flows) ? d.matrix_flows : (d.flows || []);
+  const metric = chartMetric === 'cost' ? 'cost_usd' : chartMetric === 'requests' ? 'requests' : 'tokens';
+  const value = f => Number.isFinite(f[metric]) && f[metric] >= 0 ? f[metric] : 0;
   const show = v => chartMetric === 'cost' ? formatCapUsd(v) : chartMetric === 'requests' ? num(v) : tokens(v);
+  const total = flows.reduce((n,f) => n + value(f),0);
+  const summary = d.summary || {};
+  const whole = chartMetric === 'cost' ? summary.estimated_usd : summary[metric];
+  const hasWhole = Number.isFinite(whole) && whole >= 0;
+  const difference = hasWhole && Math.abs(whole-total) > (chartMetric === 'cost' ? Math.max(0.01, flows.length * 0.00005) : 0);
+  const incomplete = d.matrix_coverage?.complete === false || difference || (!Array.isArray(d.matrix_flows) && !hasWhole);
+  const pricingPartial = chartMetric === 'cost' && Number.isFinite(summary.priced_requests) && Number.isFinite(summary.requests) && summary.priced_requests < summary.requests;
+  const caveat = [incomplete ? `矩阵覆盖不完整：已纳入 ${show(total)}${hasWhole ? ' / 全局 ' + show(whole) : ''}；占比按已纳入部分计算，空白单元格可能未统计。` : '',
+    pricingPartial ? `费用仅统计已计价 ${num(summary.priced_requests)} / ${num(summary.requests)} 次；未计价不等于零费用。` : ''].filter(Boolean).join(' ');
+  const note = caveat ? `<p class="mx-note warning" role="status">${esc(caveat)}</p>` : '';
   const axis = (key, max) => {
     const sums = new Map();
-    for (const f of d.flows || []) {
+    for (const f of flows) {
       const e = sums.get(f[key + '_id']) || { id: f[key + '_id'], label: f[key + '_label'], sum: 0 };
       e.sum += value(f);
       sums.set(e.id, e);
@@ -2296,17 +2326,29 @@ function usageMatrix(d, rowKey, rowMax = 8, colMax = 6) {
     return [...all.slice(0, max - 1), { id: '__rest__', label: `其他 ${tail.length} 个`, sum: tail.reduce((n, e) => n + e.sum, 0), ids: new Set(tail.map(e => e.id)) }];
   };
   const rows = axis(rowKey, rowMax), cols = axis(colKey, colMax);
-  if (!rows.length) return '<div class="empty">这段时间还没有用量</div>';
+  if (!rows.length) {
+    const hasCalls = Number(summary.requests) > 0 || flows.some(f => f.requests > 0);
+    const message = chartMetric === 'cost' && hasCalls
+      ? (summary.priced_requests === 0 || !hasWhole ? '有调用记录，但费用尚未计价' : incomplete ? '已纳入关系没有可展示费用，完整统计仍有限' : '已计价费用为零')
+      : hasCalls ? (incomplete ? '已纳入关系暂无该指标数据' : '有调用记录，但当前指标为零') :
+        incomplete ? '已纳入关系暂无数据，不能确认全部无用量' : '这段时间还没有用量';
+    return note + `<div class="empty" role="status">${message}</div>`;
+  }
   const has = (e, id) => e.ids ? e.ids.has(id) : e.id === id;
-  const cell = (r, c) => (d.flows || []).reduce((n, f) => n + (has(r, f[rowKey + '_id']) && has(c, f[colKey + '_id']) ? value(f) : 0), 0);
-  const grid = rows.map(r => cols.map(c => cell(r, c)));
-  const peak = Math.max(...grid.flat(), 1e-9), total = rows.reduce((n, r) => n + r.sum, 0);
-  return `<div class="mx-scroll"><table class="mx">
-    <thead><tr><th scope="col">${rowKey === 'agent' ? '谁在用' : '谁提供'}</th><th scope="col">合计</th>${cols.map(c => `<th scope="col" class="mx-c" title="${esc(c.label)}">${esc(truncate(c.label, 18))}</th>`).join('')}</tr></thead>
-    <tbody>${rows.map((r, i) => `<tr>
+  const cell = (r, c) => flows.filter(f => has(r,f[rowKey+'_id']) && has(c,f[colKey+'_id']));
+  const cells = rows.map(r=>cols.map(c=>cell(r,c)));
+  const grid = cells.map(row=>row.map(fs=>fs.reduce((n,f)=>n+value(f),0)));
+  const peak = Math.max(...grid.flat(), 1e-9);
+  return note + `<div class="mx-scroll" tabindex="0" role="region" aria-label="用量对照表（可横向滚动）"><table class="mx">
+    <thead><tr><th scope="col">${rowKey === 'agent' ? '谁在用' : '谁提供'}</th><th scope="col">${incomplete ? '已纳入合计' : '合计'}</th>${cols.map(c => `<th scope="col" class="mx-c" title="${esc(c.label)}">${esc(truncate(c.label, 18))}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map((r,i)=>`<tr>
       <th scope="row">${rowKey === 'provider' && !r.ids ? `<button type="button" class="mx-name" data-pdrill-id="${esc(r.id)}" data-pdrill-label="${esc(r.label)}">${esc(r.label)}</button>` : `<span class="mx-name">${esc(r.label)}</span>`}</th>
       <td class="mx-sum">${show(r.sum)}<small>${pct(r.sum / total * 100)}%</small></td>
-      ${grid[i].map((v, j) => `<td class="mx-c" title="${esc(`${r.label} × ${cols[j].label}`)}">${v > 0 ? `<span class="mx-cell" data-tint="${(6 + Math.sqrt(v / peak) * 28).toFixed(1)}">${show(v)}</span>` : '<span class="mx-zero">·</span>'}</td>`).join('')}
+      ${grid[i].map((v,j)=>{
+        const fs=cells[i][j], unpriced=chartMetric==='cost' && fs.some(f=>f.requests>0 && (f.priced_requests===0 || f.cost_usd==null));
+        const unknown=unpriced || incomplete || (pricingPartial && fs.length>0 && !fs.some(f=>Number(f.priced_requests)>0));
+        return `<td class="mx-c" title="${esc(r.label+' × '+cols[j].label)}">${v>0 ? `<span class="mx-cell" data-tint="${(6 + Math.sqrt(v / peak) * 28).toFixed(1)}">${show(v)}</span>` : unknown ? '<span class="mx-zero" aria-label="未确认或未计价">—</span>' : '<span class="mx-zero" aria-label="零">·</span>'}</td>`;
+      }).join('')}
     </tr>`).join('')}</tbody></table></div>`;
 }
 
@@ -2315,6 +2357,7 @@ function providersView() {
   if (!unifiedData) return usagePendingView('谁提供');
   const d = unifiedData, x = d.summary || {}, cmp = d.comparison || {};
   const isLevel2 = Boolean(pDrill.provId);
+  const selectedMode = pMode === 'matrix' && isLevel2 ? 'treemap' : pMode;
   const topNodes = buildProviderTop(d);
   let levelNodes = topNodes;
   if (pDrill.provId === '__others__') {
@@ -2353,6 +2396,7 @@ function providersView() {
 
   ${kuFilterChipsHtml()}
   ${readStatus(unifiedError, unifiedLoading, d.generated_at, true, 'retry-insights')}
+  ${attributionNotice(d)}
   <div class="kpi-strip">
     <div class="kpi-item">
       <div class="kpi-label">总供给 Token ${deltaTag(cmp.tokens_delta_pct)}</div>
@@ -2376,12 +2420,12 @@ function providersView() {
       <div class="stage-bar">
         <div class="crumbs">${crumbs.join('')}</div>
         <div class="head-tools">
-          <div class="seg" role="tablist" aria-label="视图模式">
-            <button type="button" class="seg-btn ${pMode === 'matrix' ? 'active' : ''}" data-pmode="matrix">对照表</button>
-            <button type="button" class="seg-btn ${pMode === 'treemap' ? 'active' : ''}" data-pmode="treemap">矩形图</button>
-            <button type="button" class="seg-btn ${pMode === 'sunburst' ? 'active' : ''}" data-pmode="sunburst">旭日图</button>
-            <button type="button" class="seg-btn ${pMode === 'sankey' ? 'active' : ''}" data-pmode="sankey">流向图</button>
-            <button type="button" class="seg-btn ${pMode === 'trend' ? 'active' : ''}" data-pmode="trend">趋势</button>
+          <div class="seg" role="group" aria-label="视图模式">
+            <button type="button" class="seg-btn ${selectedMode === 'matrix' ? 'active' : ''}" data-pmode="matrix" aria-pressed="${selectedMode === 'matrix'}" ${isLevel2 ? 'disabled title="返回全部供给查看对照表"' : ''}>对照表</button>
+            <button type="button" class="seg-btn ${selectedMode === 'treemap' ? 'active' : ''}" data-pmode="treemap" aria-pressed="${selectedMode === 'treemap'}">矩形图</button>
+            <button type="button" class="seg-btn ${selectedMode === 'sunburst' ? 'active' : ''}" data-pmode="sunburst" aria-pressed="${selectedMode === 'sunburst'}">旭日图</button>
+            <button type="button" class="seg-btn ${selectedMode === 'sankey' ? 'active' : ''}" data-pmode="sankey" aria-pressed="${selectedMode === 'sankey'}">流向图</button>
+            <button type="button" class="seg-btn ${selectedMode === 'trend' ? 'active' : ''}" data-pmode="trend" aria-pressed="${selectedMode === 'trend'}">趋势</button>
           </div>
           ${pMode !== 'sankey' ? `<div class="seg" role="group" aria-label="指标">
             ${[['tokens', 'Token'], ['cost', '费用'], ['requests', '调用']].map(([m, lb]) => `<button type="button" class="seg-btn ${chartMetric === m ? 'active' : ''}" data-cmetric="${m}">${lb}</button>`).join('')}
@@ -2935,9 +2979,15 @@ function usageQuery() {
   if (view !== 'overview') for (const k of ['model', 'project', 'agent']) if (uFilters[k]) q.set(k, uFilters[k]);
   return q.toString();
 }
+function resetStreamPosition() {
+  streamPage = 0;
+  streamBefore = null;
+  streamPreviousSlices = [];
+}
 function streamQuery() {
   const home = view === 'overview';
   return new URLSearchParams({ page: String(home ? 0 : streamPage), size: '50', filter: home ? 'all' : streamFilter,
+    ...(!home && streamBefore ? { before: streamBefore } : {}),
     ...(!home && streamProvider ? { provider: streamProvider } : {}),
     ...(!home && streamDevice ? { device: streamDevice } : {}),
     ...(!home && streamQ.trim() ? { q: streamQ.trim() } : {})
@@ -2955,8 +3005,20 @@ function syncReadContexts() {
     streamLoading = streamPending === key;
   }
 }
+function renderInitial() {
+  const title = {overview:'工作台',slots:'业务模型',stream:'实时监测','usage-consumers':'谁在用','usage-providers':'谁提供',accounts:'账号与接入',system:'系统与排查'}[view] || '工作台';
+  const panel = $('#view');
+  panel?.setAttribute?.('aria-busy', loading && !stateError ? 'true' : 'false');
+  if (panel) panel.innerHTML = `<div class="page-head"><h1>${title}</h1></div>
+    ${stateError ? '<div class="empty">暂未取得网关状态。可重试读取，不会发起模型请求。</div>' :
+      '<section class="initial-state" role="status"><h2>正在读取网关状态</h2><p>较慢时仍可停止等待，再尝试读取。</p><button type="button" class="secondary" id="cancel-state-read">停止等待</button></section>'}`;
+  $('#notice').innerHTML = stateError ? `<div class="warning read-status" role="status"><span>${esc(stateError)}</span><button type="button" class="text-btn" data-retry-state="1">重试</button></div>` : '';
+  $$('.nav').forEach(n=>{ const active=n.dataset.view===view; n.classList.toggle('active',active); if(active)n.setAttribute('aria-current','page'); else n.removeAttribute?.('aria-current'); });
+}
 function render() {
-  if (!state || inputComposing) return;
+  if (inputComposing) return;
+  if (!state) { renderInitial(); return; }
+  $('#view').setAttribute?.('aria-busy','false');
   syncReadContexts();
   if ($('#yaml-panel')) yamlOpen = $('#yaml-panel').open;
   if ($('#quota-failures')) quotaFailuresOpen = $('#quota-failures').open;
@@ -3032,7 +3094,7 @@ function go(v) {
   location.hash = currentRoute();
   render();
   window.scrollTo?.(0, 0);
-  ensureInsights();
+  if (state) ensureInsights();
 }
 
 // --- Modal Drawers & Confirmation ---
@@ -3565,12 +3627,30 @@ function toast(text) {
 const toLogin = () => location.replace('/login' + (/^#[a-z-]{1,24}$/.test(location.hash) ? location.hash : ''));
 const autoOn = () => { try { return localStorage.getItem('hg-auto') !== '0'; } catch { return true; } };
 
+// Bound GET waits even if the transport does not resolve promptly. POSTs are not retried.
+function startRead(path, deadline = 20000) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let reason = '', rejectWait;
+  const waiting = new Promise((_, reject) => { rejectWait = reject; });
+  const cancel = (why = '已停止等待') => {
+    if (reason) return;
+    reason = why;
+    rejectWait(Error(why));
+    controller?.abort();
+  };
+  const timer = setTimeout(() => cancel('读取超时'), deadline);
+  const fetchJson = async () => {
+    const r = await fetch('/api/' + path, controller ? {signal:controller.signal} : {});
+    if (r.status === 401) { toLogin(); throw Error('登录已过期'); }
+    let d;
+    try { d = await r.json(); } catch { throw Error(r.ok ? '返回数据不可读取' : '读取失败 (HTTP ' + r.status + ')'); }
+    if (!r.ok) throw Error(d.error || '读取失败');
+    return d;
+  };
+  return {cancel, promise:Promise.race([fetchJson(),waiting]).finally(()=>clearTimeout(timer))};
+}
 async function getApi(path) {
-  const r = await fetch('/api/' + path);
-  if (r.status === 401) { toLogin(); throw Error('登录已过期'); }
-  const d = await r.json();
-  if (!r.ok) throw Error(d.error || '读取失败');
-  return d;
+  return startRead(path, 25000).promise;
 }
 
 async function post(path, data) {
@@ -3582,14 +3662,18 @@ async function post(path, data) {
 }
 
 async function load(force = false, automatic = false) {
-  if (loading) return;
+  if (loading || (automatic && statePaused)) return false;
+  if (!automatic) statePaused = false;
   loading = true;
   if ($('#refresh')) $('#refresh').disabled = true;
+  if (!state) {
+    stateError = '';
+    if ($('#sync')) $('#sync').textContent = '读取中';
+    renderInitial();
+  } else if ($('#sync')) $('#sync').textContent = '正在更新…';
+  const request = stateRequest = startRead('state', 15000);
   try {
-    const r = await fetch('/api/state');
-    if (r.status === 401) { toLogin(); return; }
-    if (!r.ok) throw Error('读取失败');
-    const next = await r.json();
+    const next = await request.promise;
     next.accounts ||= []; next.quotas ||= []; next.settings ||= {};
     state = next;
     stateError = '';
@@ -3600,13 +3684,15 @@ async function load(force = false, automatic = false) {
     ensureInsights(force, automatic);
     if (!healthData || force) loadHealth(true);
     return true;
-  } catch {
-    stateError = state ? '连接中断，正在显示上次结果，状态未更新' : '连接中断，未取得网关状态';
-    if ($('#sync')) $('#sync').textContent = '连接中断';
+  } catch (e) {
+    const reason = ['读取超时','已停止等待','登录已过期'].includes(e.message) ? e.message : '连接中断';
+    stateError = reason + (state ? '，正在显示上次结果，状态未更新' : '，未取得网关状态');
+    if ($('#sync')) $('#sync').textContent = reason;
     if (state) render();
-    else $('#notice').innerHTML = `<div class="warning read-status"><span>${esc(stateError)}</span><button type="button" class="text-btn" data-retry-state="1">重试</button></div>`;
+    else renderInitial();
     return false;
   } finally {
+    if (stateRequest === request) stateRequest = null;
     loading = false;
     if ($('#refresh')) $('#refresh').disabled = false;
   }
@@ -3674,7 +3760,7 @@ function scheduleStream() {
   if (streamLive) {
     streamTimer = setInterval(() => {
       if (document.hidden || inputComposing || $('#drawer')?.open || $('#confirm-dialog')?.open || document.activeElement?.matches?.('input,select,textarea')) return;
-      if ((view === 'stream' && streamPage === 0) || view === 'overview') loadStream(true);
+      if ((view === 'stream' && streamPage === 0 && !streamBefore) || view === 'overview') loadStream(true);
     }, 10000);
   }
 }
@@ -3687,7 +3773,7 @@ async function ensureInsights(force = false, automatic = false) {
     return;
   }
   if (view === 'slots') { await loadSlots(force); return; }
-  if (view === 'stream') { if (!automatic || (streamLive && streamPage === 0)) await loadStream(); return; }
+  if (view === 'stream') { if (!automatic || (streamLive && streamPage === 0 && !streamBefore)) await loadStream(); return; }
   if (view === 'overview') { ensureUnifiedUsage(force); loadStream(true); loadSlots(force, true); return; }
   if (['usage-consumers', 'usage-providers'].includes(view)) { await ensureUnifiedUsage(force); return; }
   if (view === 'system') {
@@ -3826,7 +3912,7 @@ document.addEventListener('input', e => {
   if (t.id === 'alias-src') aliasDraft.src = t.value;
   if (t.id === 'alias-dst') aliasDraft.dst = t.value;
   if (t.id === 'stream-search') {
-    streamQ = t.value; streamPage = 0;
+    streamQ = t.value; resetStreamPosition();
     render();
     clearTimeout(streamSearchTimer);
     streamSearchTimer = setTimeout(() => { if (view === 'stream') loadStream(); }, 180);
@@ -3887,8 +3973,8 @@ document.addEventListener('change', async e => {
   if (t.id === 'disabled-toggle') { includeDisabled = t.checked; render(); }
   if (t.id === 'auto-refresh') { try { localStorage.setItem('hg-auto', t.checked ? '1' : '0'); } catch {} schedule(); }
   if (t.id === 'usage-device-select') { unifiedScope = t.value || 'all'; unifiedData = null; cDrill = { catId: '', appId: '' }; render(); ensureUnifiedUsage(true); }
-  if (t.id === 'stream-device') { streamDevice = t.value; streamPage = 0; loadStream(); }
-  if (t.id === 'stream-provider') { streamProvider = t.value; streamPage = 0; loadStream(); }
+  if (t.id === 'stream-device') { streamDevice = t.value; resetStreamPosition(); loadStream(); }
+  if (t.id === 'stream-provider') { streamProvider = t.value; resetStreamPosition(); loadStream(); }
   if (t.id === 'impact-model') { impactModel = t.value; render(); }
   if (['request-status', 'request-model', 'request-app', 'request-account'].includes(t.id)) {
     requestStatus = $('#request-status').value; requestModel = $('#request-model').value; requestApp = $('#request-app').value;
@@ -4056,10 +4142,20 @@ document.addEventListener('click', async e => {
     if (target.dataset.view) { go(target.dataset.view); return; }
     if (target.dataset.go) { go(target.dataset.go); return; }
     if (target.dataset.streamIdx !== undefined) { streamDetail(Number(target.dataset.streamIdx), target.dataset.streamCompact === '1'); return; }
-    if (target.id === 'reset-stream') { clearTimeout(streamSearchTimer); streamFilter = 'all'; streamDevice = streamProvider = streamQ = ''; streamPage = 0; await loadStream(); return; }
-    if (target.dataset.sfilter) { streamFilter = target.dataset.sfilter; streamPage = 0; loadStream(); return; }
+    if (target.id === 'reset-stream') { clearTimeout(streamSearchTimer); streamFilter = 'all'; streamDevice = streamProvider = streamQ = ''; resetStreamPosition(); await loadStream(); return; }
+    if (target.dataset.sfilter) { streamFilter = target.dataset.sfilter; resetStreamPosition(); loadStream(); return; }
     if (target.id === 'toggle-stream-live') { streamLive = !streamLive; scheduleStream(); render(); return; }
     if (target.id === 'refresh-stream' || target.id === 'retry-stream') { await loadStream(); return; }
+    if (target.id === 'stream-head') { resetStreamPosition(); await loadStream(); return; }
+    if (target.id === 'stream-newer') {
+      if (!streamPreviousSlices.length) return;
+      const prev = streamPreviousSlices.pop(); streamBefore = prev.before; streamPage = prev.page; await loadStream(); return;
+    }
+    if (target.id === 'stream-older') {
+      const before = streamData?.coverage?.next_before;
+      if (typeof before !== 'string' || !before || before === streamBefore) return;
+      streamPreviousSlices.push({before:streamBefore,page:streamPage}); streamBefore = before; streamPage = 0; await loadStream(); return;
+    }
     if (target.id === 'stream-prev' || target.id === 'stream-next') { streamPage += target.id === 'stream-next' ? 1 : -1; await loadStream(); return; }
     if (target.dataset.jumpConsumer) { cDrill = { catId: target.dataset.jumpConsumer, appId: '' }; cSubTab = 'hierarchy'; go('usage-consumers'); return; }
     if (target.dataset.jumpProvider) { view = 'usage-providers'; location.hash = 'usage-providers'; enterProviderDrill(target.dataset.jumpProvider, target.dataset.jumpPlabel); return; }
@@ -4069,11 +4165,12 @@ document.addEventListener('click', async e => {
     if (target.dataset.pdrillId) { enterProviderDrill(target.dataset.pdrillId, target.dataset.pdrillLabel); return; }
     if (target.dataset.cmode) {
       const m = target.dataset.cmode;
+      if (m === 'matrix' && getConsumerLevelData(unifiedData || {}).level > 1) return;
       if (m === 'trend' || m === 'activity') cSubTab = m;
       else { cSubTab = 'hierarchy'; cMode = m; }
       render(); return;
     }
-    if (target.dataset.pmode) { pMode = target.dataset.pmode; render(); return; }
+    if (target.dataset.pmode) { if (target.dataset.pmode === 'matrix' && pDrill.provId) return; pMode = target.dataset.pmode; render(); return; }
     if (target.dataset.ptab) { pDrill.tab = target.dataset.ptab; render(); return; }
     if (target.dataset.cmetric) { chartMetric = target.dataset.cmetric; render(); return; }
     if (target.dataset.utrendstack) { uTrendStack = target.dataset.utrendstack; render(); return; }
@@ -4118,6 +4215,7 @@ document.addEventListener('click', async e => {
     if (target.dataset.useGrant !== undefined) { await useResetGrant(target.dataset.grantAccount, target.dataset.useGrant, target.dataset.grantTitle, target.dataset.grantWindows); return; }
     if (target.dataset.provider) { await begin(target.dataset.provider); return; }
     if (target.dataset.copy !== undefined) { await navigator.clipboard.writeText(target.dataset.copy); toast('已复制'); return; }
+    if (target.id === 'cancel-state-read') { statePaused = true; stateRequest?.cancel('已停止等待'); return; }
     if (target.id === 'refresh' || target.dataset.retryState) { await load(true); return; }
     if (target.id === 'logout') { await post('logout', {}); location.replace('/login'); return; }
     if (target.id === 'add-account') { add(); return; }
@@ -4411,7 +4509,7 @@ window.addEventListener('hashchange', () => {
   const prev = currentRoute();
   if (applyRoute(location.hash.slice(1) || 'overview') && prev !== currentRoute()) {
     render();
-    ensureInsights();
+    if (state) ensureInsights();
   }
 });
 try {

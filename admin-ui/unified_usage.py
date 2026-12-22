@@ -26,7 +26,7 @@ JST = dt.timezone(dt.timedelta(hours=9))
 UNIFIED_LOCK = threading.Lock()
 CACHE_VERSION = 0
 UNIFIED_CACHE: dict[tuple[str, ...], tuple[float, dict]] = {}
-HEATMAP_CACHE: dict[str, tuple[float, dict]] = {}
+HEATMAP_CACHE: dict[tuple, tuple[float, dict]] = {}
 CACHE_TTL_SEC = 45.0
 HEATMAP_TTL_SEC = 300.0
 MAX_INGEST_BATCH = 2500
@@ -138,6 +138,11 @@ CREATE INDEX IF NOT EXISTS idx_ext_ts ON external_usage_events(timestamp_ms DESC
 CREATE INDEX IF NOT EXISTS idx_ext_dedup_ts ON external_usage_events(dedup_reason, timestamp_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_ext_dev_ts ON external_usage_events(device_id, timestamp_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_ext_day ON external_usage_events(day_jst);
+
+CREATE TABLE IF NOT EXISTS source_twin_pairs (
+    alias_key TEXT PRIMARY KEY,
+    kept_key TEXT NOT NULL UNIQUE REFERENCES external_usage_events(event_key) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS kettu_host_links (
     device_id TEXT PRIMARY KEY,
@@ -393,6 +398,7 @@ def connect(readonly: bool = False):
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA_SQL)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(external_usage_events)")}
         if "task_purpose" not in cols:
@@ -580,43 +586,67 @@ def _make_event_key(device_id: str, ev: dict, ts_ms: int, agent: str, model: str
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def _merge_source_twin(db, row: dict) -> bool:
-    """Fold one Magpie event reported by both of its readers into a single row.
+def _source_twin_side(row: dict) -> tuple:
+    timestamp = row["timestamp_ms"]
+    return (timestamp // 1000, timestamp % 1000 == 0, *(row[k] for k in (
+        "device_id", "agent", "origin", "model", "session_id",
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    )))
 
-    The HTTP reader keeps milliseconds but no request id; the CLI reader truncates to whole
-    seconds and carries the id. Exactly one side being on a whole second identifies the pair.
-    """
+
+def _merge_source_twin(db, row: dict, batch_sides: dict | None = None) -> bool:
+    """Pair at most one whole-second CLI event with one precise HTTP event."""
     if row["origin"] not in ("magpie_session", "magpie_gateway") or row["total_tokens"] <= 0:
+        return False
+    key = row["event_key"]
+    if db.execute("SELECT 1 FROM external_usage_events WHERE event_key = ?", (key,)).fetchone():
+        return False  # Ordinary upsert/replay of a row is not a new pairing.
+    if db.execute("""SELECT 1 FROM source_twin_pairs p
+                     JOIN external_usage_events e ON e.event_key = p.kept_key
+                     WHERE p.alias_key = ?""", (key,)).fetchone():
+        return True
+    side = _source_twin_side(row)
+    other_side = (side[0], not side[1], *side[2:])
+    if batch_sides and (len(batch_sides.get(side, ())) > 1
+                        or len(batch_sides.get(other_side, ())) > 1):
         return False
     ts = row["timestamp_ms"]
     second = ts // 1000 * 1000
     span = (second + 1, second + 999) if ts == second else (second, second)
     twin = db.execute(
-        """SELECT event_key FROM external_usage_events
+        """SELECT e.event_key FROM external_usage_events e
            WHERE timestamp_ms BETWEEN :lo AND :hi AND event_key <> :k AND dedup_reason <> 'source_twin'
+             AND NOT EXISTS (SELECT 1 FROM source_twin_pairs p WHERE p.kept_key = e.event_key)
              AND device_id = :d AND agent = :a AND origin = :o AND model = :m
              AND COALESCE(session_id, '') = :s AND input_tokens = :i AND output_tokens = :out
              AND cache_read_tokens = :cr AND cache_write_tokens = :cw
              AND (COALESCE(request_id, '') = '' OR :r = '' OR request_id = :r)
-           LIMIT 1""",
+           LIMIT 2""",
         {
             "lo": span[0], "hi": span[1], "k": row["event_key"], "d": row["device_id"],
             "a": row["agent"], "o": row["origin"], "m": row["model"], "s": row["session_id"],
             "i": row["input_tokens"], "out": row["output_tokens"], "cr": row["cache_read_tokens"],
             "cw": row["cache_write_tokens"], "r": row["request_id"],
         },
-    ).fetchone()
-    if not twin:
+    ).fetchall()
+    if len(twin) != 1:
         return False
+    kept = twin[0]["event_key"]
+    # Maintenance by older executables may have deleted the canonical event
+    # without FK enforcement. Only those orphaned aliases are reclaimable.
+    db.execute("""DELETE FROM source_twin_pairs WHERE alias_key = ?
+                  AND NOT EXISTS (SELECT 1 FROM external_usage_events WHERE event_key = kept_key)""", (key,))
+    db.execute("INSERT INTO source_twin_pairs(alias_key, kept_key) VALUES (?, ?)", (key, kept))
     db.execute(
         """UPDATE external_usage_events SET
              request_id = COALESCE(NULLIF(request_id, ''), :r),
              account = COALESCE(NULLIF(account, ''), :acct),
+             cost_usd = COALESCE(cost_usd, :cost),
              duration_ms = COALESCE(duration_ms, :dur),
              ttft_ms = COALESCE(ttft_ms, :ttft)
            WHERE event_key = :k""",
         {"r": row["request_id"], "acct": row["account"], "dur": row["duration_ms"],
-         "ttft": row["ttft_ms"], "k": twin["event_key"]},
+         "ttft": row["ttft_ms"], "cost": row["cost_usd"], "k": kept},
     )
     return True
 
@@ -823,9 +853,16 @@ def ingest_batch(payload: dict) -> dict:
     hg_index = _load_hg_dedup_index(min(ts_list), max(ts_list)) if ts_list else {}
     inserted = 0
     deduped = 0
+    batch_sides: dict[tuple, set[str]] = {}
+    for row in cleaned:
+        if row["origin"] in ("magpie_session", "magpie_gateway") and row["total_tokens"] > 0:
+            batch_sides.setdefault(_source_twin_side(row), set()).add(row["event_key"])
     with connect(readonly=False) as db:
+        # Serialize lookup + pair registration with other ingests. Exact replays and
+        # new events in the same batch must see the previous row's pairing.
+        db.execute("BEGIN IMMEDIATE")
         for row in cleaned:
-            if _merge_source_twin(db, row):
+            if _merge_source_twin(db, row, batch_sides):
                 continue
             if row["origin"] == "app_breakdown":
                 row["dedup_reason"] = "app_breakdown"
@@ -1214,6 +1251,23 @@ def _resolve_hg_consumer(akh: str, req_path: str, raw_ua: str, cm: str, names: d
     return agent_key, app_label, is_shared_gw, source_tag, task_name, sub_tag, proj_label, app_id
 
 
+def _matches_usage_filters(cm: str, pid: str, agent_key: str, agent_label: str, project: str,
+                           provider_filter: str, model_filter: str, agent_filter: str, project_filter: str) -> bool:
+    return (
+        (not provider_filter or pid == provider_filter)
+        and (not model_filter or cm.lower() == model_filter)
+        and (not agent_filter or agent_filter in (agent_key.lower(), agent_label.lower()))
+        and (not project_filter or project.lower() == project_filter)
+    )
+
+
+def _external_usage_identity(agent: str, model: str, provider: str, task_purpose: str) -> tuple:
+    eff_model = model or "unknown"
+    agent_name = normalize_agent(agent, eff_model)
+    pid, plabel = resolve_provider(provider, agent_name, eff_model)
+    return canonical_model(eff_model), pid, plabel, f"agent:{agent_name}", agent_name, str(task_purpose or "").strip()
+
+
 def _fold_hg_gateway(since_ms: int, now_ms: int, bucket_mode: str, provider_filter: str, prices: dict,
                      summary_acc: dict, series_map: dict, devices_map: dict, agents_map: dict,
                      providers_map: dict, models_map: dict, accounts_map: dict,
@@ -1268,11 +1322,7 @@ def _fold_hg_gateway(since_ms: int, now_ms: int, bucket_mode: str, provider_filt
         for r in db.execute(q, (since_ms, now_ms)):
             eff_model = r["eff_model"] or "unknown"
             cm = canonical_model(eff_model)
-            if model_filter and cm.lower() != model_filter:
-                continue
             pid, plabel = resolve_provider(r["provider"], "", eff_model)
-            if provider_filter and pid != provider_filter:
-                continue
 
             akh = r["api_key_hash"] or ""
             req_path = r["req_path"] or ""
@@ -1280,9 +1330,8 @@ def _fold_hg_gateway(since_ms: int, now_ms: int, bucket_mode: str, provider_filt
             agent_key, app_label, is_shared_gw, source_tag, task_name, sub_tag, proj_label, app_id = _resolve_hg_consumer(
                 akh, req_path, raw_ua, cm, names
             )
-            if agent_filter and agent_filter not in (agent_key.lower(), app_label.lower()):
-                continue
-            if project_filter and proj_label.lower() != project_filter:
+            if not _matches_usage_filters(cm, pid, agent_key, app_label, proj_label,
+                                          provider_filter, model_filter, agent_filter, project_filter):
                 continue
 
             req, fail = int(r["req"]), int(r["fail"])
@@ -1356,6 +1405,8 @@ def _fold_hg_gateway(since_ms: int, now_ms: int, bucket_mode: str, provider_filt
 
             fk = (pid, plabel, agent_key, app_label)
             fl = flows_map.setdefault(fk, {"tokens": 0, "requests": 0, "cost_usd": 0.0})
+            budget = fl.setdefault("_hg_budgets", {}).setdefault((cm, task_name), _new_acc())
+            _add_acc(budget, *args)
             fl["tokens"] += tok
             fl["requests"] += req
             if cost is not None:
@@ -1394,17 +1445,28 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
             params.append(device_filter)
         where_sql = " AND ".join(where)
 
-        dr = db.execute(
-            f"SELECT COUNT(*) AS req, COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tok "
-            f"FROM external_usage_events WHERE {where_sql} AND dedup_reason != '' AND dedup_reason != 'app_breakdown'",
-            params,
-        ).fetchone()
-        dedup_stats = {"requests": int(dr["req"] or 0), "tokens": int(dr["tok"] or 0)}
-
         bucket_expr = "hour_ms" if bucket_mode == "hour" else "day_jst"
         hour_jst_expr = "CAST(strftime('%H', (timestamp_ms / 1000) + 32400, 'unixepoch') AS INTEGER)"
         ext_cols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
         tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in ext_cols else "''"
+        model_expr = "COALESCE(NULLIF(served_model, ''), model)"
+        filter_args = (provider_filter, model_filter, agent_filter, project_filter)
+        match_where = ""
+        if any(filter_args):
+            def match_event(agent, model, provider, purpose):
+                cm, pid, _, key, label, project = _external_usage_identity(agent, model, provider, purpose)
+                return _matches_usage_filters(cm, pid, key, label, project, *filter_args)
+
+            db.create_function("usage_matches", 4, match_event, deterministic=True)
+            match_where = f" AND usage_matches(agent, {model_expr}, provider, {tp_expr})"
+
+        dr = db.execute(
+            f"SELECT COUNT(*) AS req, COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tok "
+            f"FROM external_usage_events WHERE {where_sql} AND dedup_reason != '' AND dedup_reason != 'app_breakdown'{match_where}",
+            params,
+        ).fetchone()
+        dedup_stats = {"requests": int(dr["req"] or 0), "tokens": int(dr["tok"] or 0)}
+
         q = f"""
             SELECT
                 {bucket_expr} AS bucket,
@@ -1440,19 +1502,11 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
             GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
         """
         for r in db.execute(q, params):
-            agent_name = normalize_agent(r["agent"], r["eff_model"])
-            agent_key = f"agent:{agent_name}"
             eff_model = r["eff_model"] or "unknown"
-            cm = canonical_model(eff_model)
-            if model_filter and cm.lower() != model_filter:
-                continue
-            if agent_filter and agent_filter not in (agent_key.lower(), agent_name.lower()):
-                continue
-            proj_label = str(r["task_purpose"] or "").strip()
-            if project_filter and proj_label.lower() != project_filter:
-                continue
-            pid, plabel = resolve_provider(r["provider"], agent_name, eff_model)
-            if provider_filter and pid != provider_filter:
+            cm, pid, plabel, agent_key, agent_name, proj_label = _external_usage_identity(
+                r["agent"], eff_model, r["provider"], r["task_purpose"]
+            )
+            if not _matches_usage_filters(cm, pid, agent_key, agent_name, proj_label, *filter_args):
                 continue
 
             req, fail = int(r["req"]), int(r["fail"])
@@ -1542,10 +1596,15 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
             if cost is not None:
                 fl["cost_usd"] += cost
 
+        db.create_function("usage_agent", 2, lambda agent, model: normalize_agent(agent, model or "unknown"), deterministic=True)
+        db.create_function("usage_model", 1, lambda model: canonical_model(model or "unknown"), deterministic=True)
+        db.create_function("usage_provider", 3, lambda provider, agent, model: resolve_provider(
+            provider, normalize_agent(agent, model or "unknown"), model or "unknown")[1], deterministic=True)
         sq = f"""
             SELECT
-                device_id, agent, session_id,
-                COALESCE(provider, '') AS provider,
+                device_id, usage_agent(agent, {model_expr}) AS session_agent, session_id,
+                MIN(usage_provider(provider, agent, {model_expr})) AS min_provider,
+                MAX(usage_provider(provider, agent, {model_expr})) AS max_provider,
                 COUNT(*) AS req,
                 SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tok,
                 SUM(input_tokens + cache_write_tokens) AS inp,
@@ -1555,27 +1614,24 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
                 SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0 END) AS cost_sum,
                 SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS priced_cnt,
                 MAX(timestamp_ms) AS last_at,
-                MIN(model) AS sample_model
+                MIN(usage_model({model_expr})) AS min_model,
+                MAX(usage_model({model_expr})) AS max_model
             FROM external_usage_events
-            WHERE {where_sql} AND dedup_reason = '' AND session_id != ''
-            GROUP BY device_id, agent, session_id
-            ORDER BY tok DESC
-            LIMIT 60
+            WHERE {where_sql} AND dedup_reason = '' AND session_id != ''{match_where}
+            GROUP BY device_id, session_agent, session_id
+            ORDER BY tok DESC, last_at DESC, device_id, session_agent, session_id
+            LIMIT 30
         """
         for sr in db.execute(sq, params):
-            ag_name = normalize_agent(sr["agent"])
-            pid, plabel = resolve_provider(sr["provider"], ag_name, sr["sample_model"])
-            if provider_filter and pid != provider_filter:
-                continue
             dev_id = sr["device_id"]
             dmeta = dev_lookup.get(dev_id, {})
             sessions_out.append({
                 "device_id": dev_id,
                 "device": dmeta.get("display_name") or dev_id,
-                "agent": ag_name,
-                "provider_label": plabel,
+                "agent": sr["session_agent"],
+                "provider_label": sr["min_provider"] if sr["min_provider"] == sr["max_provider"] else "多供给",
                 "session_id": sr["session_id"],
-                "model": canonical_model(sr["sample_model"]),
+                "model": sr["min_model"] if sr["min_model"] == sr["max_model"] else "多模型",
                 "requests": int(sr["req"]),
                 "tokens": int(sr["tok"] or 0),
                 "input": int(sr["inp"] or 0),
@@ -1585,78 +1641,110 @@ def _fold_external_events(since_ms: int, now_ms: int, bucket_mode: str, device_f
                 "estimated_usd": round(float(sr["cost_sum"]), 4) if int(sr["priced_cnt"] or 0) > 0 else None,
                 "last_at": int(sr["last_at"] or 0),
             })
-            if len(sessions_out) >= 30:
-                break
 
     return sessions_out, dedup_stats, registered_devices
 
 
-def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str) -> dict:
-    """Compute 91-day (13-week) GitHub-style daily token heatmap, streak, and peak day."""
-    ck = f"{norm_scope}|{provider_filter}"
-    with UNIFIED_LOCK:
-        version = CACHE_VERSION
-        cached = HEATMAP_CACHE.get(ck)
-        if cached and time.monotonic() - cached[0] < HEATMAP_TTL_SEC:
-            return cached[1]
+def _usage_period_buckets(since_ms: int, end_ms: int, norm_scope: str, provider_filter: str,
+                          model_filter: str, agent_filter: str, project_filter: str, *, by_day: bool) -> dict:
+    """Use the same event dimensions as the summary, projecting only dimensions required by the filters."""
+    buckets = {}
+    filters = (provider_filter, model_filter, agent_filter, project_filter)
 
-    today_jst = dt.datetime.fromtimestamp(now_ms / 1000.0, tz=JST).date()
-    # Align start to Monday 12+ weeks ago (total 91..97 days ending today)
-    start_date = today_jst - dt.timedelta(days=90)
-    start_date = start_date - dt.timedelta(days=start_date.weekday())
-    since_ms = int(dt.datetime(start_date.year, start_date.month, start_date.day, tzinfo=JST).timestamp() * 1000)
+    def accumulate(r):
+        v = buckets.setdefault(r["d"], {"tokens": 0, "requests": 0})
+        v["tokens"] += int(r["tok"] or 0)
+        v["requests"] += int(r["req"] or 0)
 
-    daily: dict[str, dict] = {}
     if norm_scope in ("all", "gateway") and backend.HISTORY_DB.exists():
-        try:
-            with insights.source(6) as db:
-                cols = {r[1] for r in db.execute("PRAGMA table_info(usage_events)")}
-                exprs = _hg_token_sql_exprs(cols)
-                m_expr = "COALESCE(NULLIF(resolved_model, ''), model)" if "resolved_model" in cols else "model"
-                q = f"""
-                    SELECT date((timestamp_ms / 1000) + 32400, 'unixepoch') AS d,
-                           COALESCE(provider, '') AS provider, {m_expr} AS eff_model,
-                           COUNT(*) AS req,
-                           SUM({exprs['all_tok']}) AS tok
-                    FROM usage_events WHERE timestamp_ms >= ? AND timestamp_ms <= ?
-                    GROUP BY 1, 2, 3
-                """
-                for r in db.execute(q, (since_ms, now_ms)):
-                    if provider_filter:
-                        pid, _ = resolve_provider(r["provider"], "", r["eff_model"])
-                        if pid != provider_filter:
-                            continue
-                    cell = daily.setdefault(r["d"], {"tokens": 0, "requests": 0})
-                    cell["tokens"] += int(r["tok"] or 0)
-                    cell["requests"] += int(r["req"] or 0)
-        except Exception:
-            pass
+        with insights.source(6) as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(usage_events)")}
+            exprs = _hg_token_sql_exprs(cols)
+            day = "date((timestamp_ms / 1000) + 32400, 'unixepoch')" if by_day else "''"
+            m = "COALESCE(NULLIF(resolved_model, ''), model)" if "resolved_model" in cols else "model"
+            consumer = bool(agent_filter or project_filter)
+            if consumer:
+                names = insights.aliases()
+            fields = [
+                (day, "d"),
+                (m if any(filters) else "''", "eff_model"),
+                ("COALESCE(provider,'')" if provider_filter else "''", "provider"),
+                ("COALESCE(api_key_hash,'')" if consumer else "''", "akh"),
+                ("COALESCE(path,'')" if consumer and "path" in cols else "''", "req_path"),
+                ("COALESCE(user_agent,'')" if consumer and "user_agent" in cols else "''", "user_agent"),
+            ]
+            projection = ", ".join(f"{expr} AS {label}" for expr, label in fields)
+            for r in db.execute(
+                f"SELECT {projection}, COUNT(*) AS req, SUM({exprs['all_tok']}) AS tok "
+                "FROM usage_events WHERE timestamp_ms >= ? AND timestamp_ms <= ? GROUP BY 1,2,3,4,5,6",
+                (since_ms, end_ms),
+            ):
+                eff_model = r["eff_model"] or "unknown"
+                cm = canonical_model(eff_model) if any(filters) else ""
+                pid = resolve_provider(r["provider"], "", eff_model)[0] if provider_filter else ""
+                agent_key = app_label = project = ""
+                if consumer:
+                    agent_key, app_label, _, _, _, _, project, _ = _resolve_hg_consumer(
+                        r["akh"], r["req_path"], r["user_agent"], cm, names
+                    )
+                if _matches_usage_filters(cm, pid, agent_key, app_label, project, *filters):
+                    accumulate(r)
 
     if norm_scope in ("all", "local") or norm_scope.startswith("device:"):
         dev_filter = norm_scope.split(":", 1)[1] if norm_scope.startswith("device:") else ""
         with connect(readonly=True) as db:
             if db is not None:
                 where = ["timestamp_ms >= ?", "timestamp_ms <= ?", "dedup_reason = ''"]
-                params: list = [since_ms, now_ms]
+                params: list = [since_ms, end_ms]
                 if dev_filter:
                     where.append("device_id = ?")
                     params.append(dev_filter)
-                q = f"""
-                    SELECT day_jst AS d, agent, COALESCE(provider, '') AS provider,
-                           COALESCE(NULLIF(served_model, ''), model) AS eff_model,
-                           COUNT(*) AS req,
-                           SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tok
-                    FROM external_usage_events WHERE {' AND '.join(where)}
-                    GROUP BY 1, 2, 3, 4
-                """
-                for r in db.execute(q, params):
-                    if provider_filter:
-                        pid, _ = resolve_provider(r["provider"], normalize_agent(r["agent"]), r["eff_model"])
-                        if pid != provider_filter:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")} if project_filter else set()
+                fields = [
+                    ("day_jst" if by_day else "''", "d"),
+                    ("agent" if agent_filter or provider_filter else "''", "agent"),
+                    ("COALESCE(provider,'')" if provider_filter else "''", "provider"),
+                    ("COALESCE(NULLIF(served_model,''), model)" if model_filter or agent_filter or provider_filter else "''", "eff_model"),
+                    ("COALESCE(task_purpose,'')" if "task_purpose" in cols else "''", "task_purpose"),
+                ]
+                projection = ", ".join(f"{expr} AS {label}" for expr, label in fields)
+                for r in db.execute(
+                    f"SELECT {projection}, COUNT(*) AS req, "
+                    "SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tok "
+                    f"FROM external_usage_events WHERE {' AND '.join(where)} GROUP BY 1,2,3,4,5",
+                    params,
+                ):
+                    if any(filters):
+                        cm, pid, _, key, label, project = _external_usage_identity(
+                            r["agent"], r["eff_model"], r["provider"], r["task_purpose"]
+                        )
+                        if not _matches_usage_filters(cm, pid, key, label, project, *filters):
                             continue
-                    cell = daily.setdefault(r["d"], {"tokens": 0, "requests": 0})
-                    cell["tokens"] += int(r["tok"] or 0)
-                    cell["requests"] += int(r["req"] or 0)
+                    accumulate(r)
+    return buckets
+
+
+def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str, model_filter: str = "",
+                     agent_filter: str = "", project_filter: str = "", *, refresh: bool = False) -> dict | None:
+    """Compute 91-day (13-week) GitHub-style daily token heatmap, streak, and peak day."""
+    today_jst = dt.datetime.fromtimestamp(now_ms / 1000.0, tz=JST).date()
+    ck = (today_jst, norm_scope, provider_filter, model_filter, agent_filter, project_filter)
+    with UNIFIED_LOCK:
+        version = CACHE_VERSION
+        cached = HEATMAP_CACHE.get(ck)
+        if not refresh and cached and time.monotonic() - cached[0] < HEATMAP_TTL_SEC:
+            return cached[1]
+
+    # Align start to Monday 12+ weeks ago (total 91..97 days ending today)
+    start_date = today_jst - dt.timedelta(days=90)
+    start_date = start_date - dt.timedelta(days=start_date.weekday())
+    since_ms = int(dt.datetime(start_date.year, start_date.month, start_date.day, tzinfo=JST).timestamp() * 1000)
+    try:
+        daily = _usage_period_buckets(since_ms, now_ms, norm_scope, provider_filter, model_filter,
+                                      agent_filter, project_filter, by_day=True)
+    except sqlite3.Error:
+        # A failed source cannot be represented as zero usage.
+        return None
 
     days_list = []
     cur = start_date
@@ -1720,69 +1808,21 @@ def _compute_heatmap(now_ms: int, norm_scope: str, provider_filter: str) -> dict
     return out
 
 
-def _compute_prev_comparison(since_ms: int, now_ms: int, norm_scope: str, provider_filter: str, cur_tokens: int, cur_reqs: int) -> dict | None:
+def _compute_prev_comparison(since_ms: int, now_ms: int, norm_scope: str, provider_filter: str,
+                             cur_tokens: int, cur_reqs: int, model_filter: str = "",
+                             agent_filter: str = "", project_filter: str = "") -> dict | None:
     if since_ms <= 0:
         return None
     span = now_ms - since_ms
     if span <= 0 or span > 100 * 86400_000:
         return None
-    p_start, p_end = since_ms - span, since_ms
-    prev_tok = 0
-    prev_req = 0
-    if norm_scope in ("all", "gateway") and backend.HISTORY_DB.exists():
-        try:
-            with insights.source(4) as db:
-                cols = {r[1] for r in db.execute("PRAGMA table_info(usage_events)")}
-                exprs = _hg_token_sql_exprs(cols)
-                if not provider_filter:
-                    row = db.execute(
-                        f"SELECT COUNT(*) AS req, COALESCE(SUM({exprs['all_tok']}), 0) AS tok "
-                        "FROM usage_events WHERE timestamp_ms >= ? AND timestamp_ms < ?",
-                        (p_start, p_end),
-                    ).fetchone()
-                    prev_req += int(row["req"] or 0)
-                    prev_tok += int(row["tok"] or 0)
-                else:
-                    m_expr = "COALESCE(NULLIF(resolved_model, ''), model)" if "resolved_model" in cols else "model"
-                    for r in db.execute(
-                        f"SELECT COALESCE(provider,'') AS provider, {m_expr} AS eff_model, COUNT(*) AS req, "
-                        f"SUM({exprs['all_tok']}) AS tok "
-                        "FROM usage_events WHERE timestamp_ms >= ? AND timestamp_ms < ? GROUP BY 1, 2",
-                        (p_start, p_end),
-                    ):
-                        if resolve_provider(r["provider"], "", r["eff_model"])[0] == provider_filter:
-                            prev_req += int(r["req"] or 0)
-                            prev_tok += int(r["tok"] or 0)
-        except Exception:
-            pass
-
-    if norm_scope in ("all", "local") or norm_scope.startswith("device:"):
-        dev_filter = norm_scope.split(":", 1)[1] if norm_scope.startswith("device:") else ""
-        with connect(readonly=True) as db:
-            if db is not None:
-                where = ["timestamp_ms >= ?", "timestamp_ms < ?", "dedup_reason = ''"]
-                params: list = [p_start, p_end]
-                if dev_filter:
-                    where.append("device_id = ?")
-                    params.append(dev_filter)
-                if not provider_filter:
-                    row = db.execute(
-                        f"SELECT COUNT(*) AS req, COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tok "
-                        f"FROM external_usage_events WHERE {' AND '.join(where)}",
-                        params,
-                    ).fetchone()
-                    prev_req += int(row["req"] or 0)
-                    prev_tok += int(row["tok"] or 0)
-                else:
-                    for r in db.execute(
-                        f"SELECT agent, COALESCE(provider,'') AS provider, COALESCE(NULLIF(served_model,''), model) AS eff_model, "
-                        f"COUNT(*) AS req, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tok "
-                        f"FROM external_usage_events WHERE {' AND '.join(where)} GROUP BY 1, 2, 3",
-                        params,
-                    ):
-                        if resolve_provider(r["provider"], normalize_agent(r["agent"]), r["eff_model"])[0] == provider_filter:
-                            prev_req += int(r["req"] or 0)
-                            prev_tok += int(r["tok"] or 0)
+    try:
+        prior = _usage_period_buckets(since_ms - span, since_ms - 1, norm_scope, provider_filter,
+                                      model_filter, agent_filter, project_filter, by_day=False)
+    except sqlite3.Error:
+        return None
+    prev = prior.get("", {})
+    prev_tok, prev_req = prev.get("tokens", 0), prev.get("requests", 0)
 
     return {
         "prev_tokens": prev_tok,
@@ -1792,198 +1832,148 @@ def _compute_prev_comparison(since_ms: int, now_ms: int, norm_scope: str, provid
     }
 
 
+def _partition_usage_budget(acc: dict, weights: list[int]) -> list[dict]:
+    """Partition one observed budget without inventing counters or token components."""
+    def distribute(total: int, sizes: list[int]) -> list[int]:
+        denominator = sum(sizes)
+        if not denominator:
+            return [0] * len(sizes)
+        qr = [divmod(total * size, denominator) for size in sizes]
+        result = [q for q, _ in qr]
+        for i in sorted(range(len(sizes)), key=lambda i: -qr[i][1])[:total - sum(result)]:
+            result[i] += 1
+        return result
+
+    shares = [_new_acc() for _ in weights]
+    component_caps = weights.copy()
+    for field in ("uncached_input", "cache_write", "output", "cache_read"):
+        portions = distribute(acc[field], component_caps)
+        for i, value in enumerate(portions):
+            shares[i][field] = value
+            component_caps[i] -= value
+    for share in shares:
+        share["input"] = share["uncached_input"] + share["cache_write"]
+        share["net_tokens"] = share["input"] + share["output"]
+        share["tokens"] = share["net_tokens"] + share["cache_read"]
+    for field in ("requests", "reasoning", "unpriced_tokens", "speed_tokens", "speed_ms"):
+        for share, value in zip(shares, distribute(acc[field], weights)):
+            share[field] = value
+    for field in ("failed", "priced_requests", "ttft_count"):
+        for share, value in zip(shares, distribute(acc[field], [s["requests"] for s in shares])):
+            share[field] = value
+    for field, measure in (("cost_usd", "priced_requests"), ("ttft_sum", "ttft_count")):
+        sizes = [s[measure] for s in shares]
+        denominator = sum(sizes)
+        if denominator:
+            for share, size in zip(shares, sizes):
+                share[field] = acc[field] * size / denominator
+    return shares
+
+
 def _fold_app_breakdowns(since_ms: int, now_ms: int, provider_filter: str, prices: dict,
                          agents_map: dict, flows_map: dict) -> None:
-    """Decompose shared HG gateway keys into real business apps (应用甲/应用乙/外部分享) & internal purposes without double-counting."""
+    """Use app telemetry as attribution hints, not as another source of usage.
+
+    Budgets are real HG usage for one provider + canonical model in the chosen
+    window. Dedicated usage consumes its own app's hints before shared keys can
+    be reattributed. Both application and purpose estimates are bounded by the
+    observed budgets, including the unattributed remainder.
+    """
     with connect(readonly=True) as db:
         if db is None:
             return
         cols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
-        tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in cols else "''"
-        q = f"""
-            SELECT agent, {tp_expr} AS task_purpose,
-                   COALESCE(NULLIF(served_model, ''), model) AS eff_model,
-                   COUNT(*) AS req,
-                   SUM(CASE WHEN failed != 0 THEN 1 ELSE 0 END) AS fail,
-                   SUM(input_tokens) AS inp, SUM(output_tokens) AS out_tok,
-                   SUM(reasoning_tokens) AS reas, SUM(cache_read_tokens) AS cr,
-                   SUM(cache_write_tokens) AS cw,
-                   SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0 END) AS cost_sum,
-                   SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS priced_cnt,
-                   SUM(CASE WHEN cost_usd IS NULL THEN input_tokens ELSE 0 END) AS unp_in,
-                   SUM(CASE WHEN cost_usd IS NULL THEN output_tokens ELSE 0 END) AS unp_out,
-                   SUM(CASE WHEN cost_usd IS NULL THEN cache_read_tokens ELSE 0 END) AS unp_cr,
-                   SUM(CASE WHEN cost_usd IS NULL THEN cache_write_tokens ELSE 0 END) AS unp_cw,
-                   SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unp_cnt,
-                   SUM(CASE WHEN ttft_ms IS NOT NULL AND ttft_ms >= 0 THEN ttft_ms ELSE 0 END) AS ttft_sum,
-                   SUM(CASE WHEN ttft_ms IS NOT NULL AND ttft_ms >= 0 THEN 1 ELSE 0 END) AS ttft_cnt,
-                   SUM(CASE WHEN output_tokens >= 100 AND duration_ms IS NOT NULL AND duration_ms > COALESCE(ttft_ms, 0) + 1000
-                       THEN output_tokens ELSE 0 END) AS spd_tok,
-                   SUM(CASE WHEN output_tokens >= 100 AND duration_ms IS NOT NULL AND duration_ms > COALESCE(ttft_ms, 0) + 1000
-                       THEN (duration_ms - COALESCE(ttft_ms, 0)) ELSE 0 END) AS spd_ms
+        purpose = "COALESCE(task_purpose, '')" if "task_purpose" in cols else "''"
+        hints: dict[tuple[str, str], dict[tuple[str, str], int]] = {}
+        for r in db.execute(f"""
+            SELECT agent, {purpose} AS purpose, COALESCE(NULLIF(served_model, ''), model) AS model,
+                   SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens) AS tokens
             FROM external_usage_events
-            WHERE timestamp_ms >= ? AND timestamp_ms <= ? AND origin = 'app_breakdown'
-            GROUP BY 1, 2, 3
-        """
-        attributed_by_prov: dict[str, int] = {}
-        total_attr_tok = 0
-
-        # Group breakdown rows by app_label first so apps that now have dedicated HG keys
-        # enrich their sub_tasks seamlessly and only deduct historical shared-key overflow.
-        by_app: dict[str, dict] = {}
-        for r in db.execute(q, (since_ms, now_ms)):
-            eff_model = r["eff_model"] or "unknown"
-            pid, plabel = resolve_provider("", "", eff_model)
+            WHERE timestamp_ms BETWEEN ? AND ? AND origin = 'app_breakdown'
+            GROUP BY 1,2,3 ORDER BY 1,2,3
+        """, (since_ms, now_ms)):
+            model = r["model"] or "unknown"
+            pid, _ = resolve_provider("", "", model)
             if provider_filter and pid != provider_filter:
                 continue
-            req, fail = int(r["req"]), int(r["fail"])
-            inp, out, reas = int(r["inp"] or 0), int(r["out_tok"] or 0), int(r["reas"] or 0)
-            cr, cw = int(r["cr"] or 0), int(r["cw"] or 0)
-            tok = inp + cw + out + cr
-            if tok <= 0:
+            app = (r["agent"] or "").strip()
+            tok = int(r["tokens"] or 0)
+            if not app or tok <= 0:
                 continue
-            cost_val = float(r["cost_sum"] or 0.0)
-            priced_n = int(r["priced_cnt"] or 0)
-            unp_cnt = int(r["unp_cnt"] or 0)
-            if unp_cnt > 0:
-                fb = _estimate_model_cost(eff_model, int(r["unp_in"] or 0), int(r["unp_out"] or 0), int(r["unp_cr"] or 0), int(r["unp_cw"] or 0), prices)
-                if fb is not None:
-                    cost_val += fb
-                    priced_n += unp_cnt
-            cost = cost_val if priced_n > 0 else None
-            ttft_s, ttft_n = float(r["ttft_sum"] or 0), int(r["ttft_cnt"] or 0)
-            spd_t, spd_m = int(r["spd_tok"] or 0), int(r["spd_ms"] or 0)
-            args = (req, fail, inp, out, reas, cr, cw, cost, priced_n, ttft_s, ttft_n, spd_t, spd_m)
+            cm = canonical_model(model)
+            key = (app, (r["purpose"] or cm).strip() or cm)
+            group = hints.setdefault((pid, cm), {})
+            group[key] = group.get(key, 0) + tok
 
-            app_label = (r["agent"] or "业务应用").strip()
-            entry = by_app.setdefault(app_label, {
-                "acc": _new_acc(), "providers": set(), "sub_tasks": {}, "flows": {},
+    def add(dst, entry, factor=1):
+        for metric, value in entry.items():
+            dst[metric] += factor * value
+
+    # Dedicated traffic has known app identity; only its purpose may be estimated.
+    # Visit known budgets before shared budgets, so the same hint is not spent twice.
+    budgets = sorted(
+        (bool(agents_map[fk[2]].get("shared_gw")), fk, cm, task, acc)
+        for fk, flow in flows_map.items() if fk[2] in agents_map
+        for (cm, task), acc in flow.get("_hg_budgets", {}).items()
+        if acc["tokens"] > 0
+    )
+    for shared, fk, cm, task, budget in budgets:
+        pid, plabel, aid, label = fk
+        group = hints.get((pid, cm), {})
+        keys = [key for key, weight in group.items()
+                if weight > 0 and (shared or (aid == f"biz:{key[0]}" and label == key[0]))]
+        weights = [group[key] for key in keys]
+        available = budget["tokens"]
+        if not weights:
+            continue
+        # Proportional integer allocation avoids query-order bias if telemetry overflows.
+        wanted = sum(weights)
+        if wanted > available:
+            qr = [divmod(w * available, wanted) for w in weights]
+            weights = [q for q, _ in qr]
+            for i in sorted(range(len(weights)), key=lambda i: -qr[i][1])[:available - sum(weights)]:
+                weights[i] += 1
+        weights.append(available - sum(weights))
+        portions = _partition_usage_budget(budget, weights)
+        old = agents_map[aid]
+        source_flow = flows_map[fk]
+        for key, portion in zip(keys, portions):
+            app, purpose = key
+            tok = portion["tokens"]
+            if not tok:
+                continue
+            group[key] -= tok
+            if not shared:
+                if task != purpose and not app.startswith("外部分享"):
+                    add(old["sub_tasks"][task], portion, -1)
+                    add(old["sub_tasks"].setdefault(purpose, _new_acc()), portion)
+                    old["estimated_purpose_tokens"] = old.get("estimated_purpose_tokens", 0) + tok
+                continue
+            external = app.startswith("外部分享")
+            target = f"biz:{app}"
+            dest = agents_map.setdefault(target, {
+                "id": target, "label": app, "source": "external_share" if external else "biz_app",
+                "is_external": external, "providers": set(), "sub_tasks": {}, "acc": _new_acc(),
             })
-            entry["providers"].add(plabel)
-            _add_acc(entry["acc"], *args)
-            if not app_label.startswith("外部分享"):
-                tp = (r["task_purpose"] or canonical_model(eff_model)).strip()
-                st = entry["sub_tasks"].setdefault(tp, _new_acc())
-                _add_acc(st, *args)
-            fl = entry["flows"].setdefault((pid, plabel), {"tokens": 0, "requests": 0, "cost_usd": 0.0})
-            fl["tokens"] += tok
-            fl["requests"] += req
-            if cost is not None:
-                fl["cost_usd"] += cost
-
-        for app_label, entry in by_app.items():
-            is_ext = app_label.startswith("外部分享")
-            agent_key = f"biz:{app_label}"
-            bd_acc = entry["acc"]
-            bd_tok = bd_acc["tokens"]
-            if bd_tok <= 0:
-                continue
-            existing = agents_map.get(agent_key)
-            if existing and existing.get("direct_hg"):
-                # App already has dedicated HG key traffic: keep exact HG totals, add only historical shared overflow
-                direct_tok = existing["acc"]["tokens"]
-                overflow_ratio = max(0.0, (bd_tok - direct_tok) / bd_tok)
-                if overflow_ratio > 0.0:
-                    acc = existing["acc"]
-                    for f in ("requests", "failed", "uncached_input", "input", "output", "reasoning", "cache_read", "cache_write", "net_tokens", "tokens", "priced_requests"):
-                        acc[f] += int(round(bd_acc[f] * overflow_ratio))
-                    acc["cost_usd"] += bd_acc["cost_usd"] * overflow_ratio
-                    existing["providers"].update(entry["providers"])
-                    for (pid, plabel), fv in entry["flows"].items():
-                        add_t = int(round(fv["tokens"] * overflow_ratio))
-                        if add_t <= 0:
-                            continue
-                        fk = (pid, plabel, agent_key, app_label)
-                        fl = flows_map.setdefault(fk, {"tokens": 0, "requests": 0, "cost_usd": 0.0})
-                        fl["tokens"] += add_t
-                        fl["requests"] += int(round(fv["requests"] * overflow_ratio))
-                        fl["cost_usd"] += fv["cost_usd"] * overflow_ratio
-                        attributed_by_prov[pid] = attributed_by_prov.get(pid, 0) + add_t
-                        total_attr_tok += add_t
-                # Replace coarse path-based sub_tasks with rich purpose breakdown scaled to final app total
-                if entry["sub_tasks"]:
-                    scale = existing["acc"]["tokens"] / max(1, bd_tok)
-                    rich_subs: dict[str, dict] = {}
-                    for tp, tacc in entry["sub_tasks"].items():
-                        scaled = dict(tacc)
-                        for f in ("requests", "failed", "uncached_input", "input", "output", "reasoning", "cache_read", "cache_write", "net_tokens", "tokens", "priced_requests"):
-                            scaled[f] = int(round(tacc[f] * scale))
-                        scaled["cost_usd"] = tacc["cost_usd"] * scale
-                        rich_subs[tp] = scaled
-                    existing["sub_tasks"] = rich_subs
-                continue
-
-            ag = agents_map.setdefault(agent_key, {
-                "id": agent_key, "label": app_label,
-                "sub": "同学共享（无需细查）" if is_ext else "自有业务 · 经 HG 网关",
-                "source": "external_share" if is_ext else "biz_app",
-                "is_external": is_ext,
-                "providers": set(), "sub_tasks": {}, "acc": _new_acc(),
+            dest["providers"].add(plabel)
+            dest["estimated_attribution_tokens"] = dest.get("estimated_attribution_tokens", 0) + tok
+            add(old["acc"], portion, -1)
+            add(dest["acc"], portion)
+            add(old["sub_tasks"][task], portion, -1)
+            if not external:
+                add(dest["sub_tasks"].setdefault(purpose, _new_acc()), portion)
+            flow = flows_map.setdefault((pid, plabel, target, app), {
+                "tokens": 0, "requests": 0, "cost_usd": 0.0,
             })
-            ag["providers"].update(entry["providers"])
-            acc = ag["acc"]
-            for f in ("requests", "failed", "uncached_input", "input", "output", "reasoning", "cache_read", "cache_write", "net_tokens", "tokens", "priced_requests", "ttft_count", "speed_tokens", "speed_ms"):
-                acc[f] += bd_acc[f]
-            acc["cost_usd"] += bd_acc["cost_usd"]
-            acc["ttft_sum"] += bd_acc["ttft_sum"]
-            if not is_ext:
-                for tp, tacc in entry["sub_tasks"].items():
-                    st = ag["sub_tasks"].setdefault(tp, _new_acc())
-                    for f in ("requests", "failed", "uncached_input", "input", "output", "reasoning", "cache_read", "cache_write", "net_tokens", "tokens", "priced_requests", "ttft_count", "speed_tokens", "speed_ms"):
-                        st[f] += tacc[f]
-                    st["cost_usd"] += tacc["cost_usd"]
-                    st["ttft_sum"] += tacc["ttft_sum"]
-            for (pid, plabel), fv in entry["flows"].items():
-                fk = (pid, plabel, agent_key, app_label)
-                fl = flows_map.setdefault(fk, {"tokens": 0, "requests": 0, "cost_usd": 0.0})
-                fl["tokens"] += fv["tokens"]
-                fl["requests"] += fv["requests"]
-                fl["cost_usd"] += fv["cost_usd"]
-                attributed_by_prov[pid] = attributed_by_prov.get(pid, 0) + fv["tokens"]
-            total_attr_tok += bd_tok
+            flow["estimated_attribution_tokens"] = flow.get("estimated_attribution_tokens", 0) + tok
+            for metric in ("tokens", "requests", "cost_usd"):
+                source_flow[metric] -= portion[metric]
+                flow[metric] += portion[metric]
 
-        if total_attr_tok <= 0:
-            return
-
-        # Subtract attributed business traffic from unnamed shared HG gateway buckets so consumer totals never inflate
-        shared_keys = [k for k, v in agents_map.items() if v.get("shared_gw")]
-        shared_total = sum(agents_map[k]["acc"]["tokens"] for k in shared_keys)
-        rem_ratio = 1.0
-        if shared_total > 0:
-            rem_ratio = max(0.0, (shared_total - total_attr_tok) / shared_total)
-            for k in shared_keys:
-                acc = agents_map[k]["acc"]
-                for f in ("requests", "failed", "uncached_input", "input", "output", "reasoning", "cache_read", "cache_write", "net_tokens", "tokens", "priced_requests"):
-                    acc[f] = int(round(acc[f] * rem_ratio))
-                acc["cost_usd"] = acc["cost_usd"] * rem_ratio
-                for tacc in agents_map[k].get("sub_tasks", {}).values():
-                    for f in ("requests", "failed", "uncached_input", "input", "output", "reasoning", "cache_read", "cache_write", "net_tokens", "tokens", "priced_requests"):
-                        tacc[f] = int(round(tacc[f] * rem_ratio))
-                    tacc["cost_usd"] = tacc["cost_usd"] * rem_ratio
-                if acc["tokens"] <= 0:
-                    agents_map.pop(k, None)
-
-        # Also trim shared gateway flows in Sankey so provider->consumer totals stay consistent
-        for fk in list(flows_map.keys()):
-            pid, _, aid, _ = fk
-            if aid in shared_keys and attributed_by_prov.get(pid, 0) > 0:
-                deduct = min(flows_map[fk]["tokens"], attributed_by_prov[pid])
-                flows_map[fk]["tokens"] -= deduct
-                attributed_by_prov[pid] -= deduct
-                if flows_map[fk]["tokens"] <= 0:
-                    flows_map.pop(fk, None)
-        for aid in shared_keys:
-            cap = agents_map.get(aid, {}).get("acc", {}).get("tokens", 0)
-            aid_fks = [fk for fk in flows_map if fk[2] == aid]
-            cur_sum = sum(flows_map[fk]["tokens"] for fk in aid_fks)
-            if cur_sum > cap and cur_sum > 0:
-                scale = cap / cur_sum
-                for fk in aid_fks:
-                    flows_map[fk]["tokens"] = int(round(flows_map[fk]["tokens"] * scale))
-                    flows_map[fk]["requests"] = int(round(flows_map[fk]["requests"] * scale))
-                    flows_map[fk]["cost_usd"] = flows_map[fk]["cost_usd"] * scale
-                    if flows_map[fk]["tokens"] <= 0:
-                        flows_map.pop(fk, None)
+    for shared, fk, _, _, _ in budgets:
+        aid = fk[2]
+        if shared and aid in agents_map and not any(agents_map[aid]["acc"].values()):
+            del agents_map[aid]
 
 
 def unified_summary(window: str = "7d", scope: str = "all", provider: str = "",
@@ -2128,18 +2118,35 @@ def unified_summary(window: str = "7d", scope: str = "all", provider: str = "",
             "agent_label": alabel,
             "tokens": v["tokens"],
             "requests": v["requests"],
+            "estimated_attribution_tokens": v.get("estimated_attribution_tokens", 0),
             "cost_usd": round(v["cost_usd"], 4),
             "share": round((v["tokens"] / total_tok) * 100, 2) if total_tok > 0 else 0.0,
         }
         for (pid, plabel, aid, alabel), v in flows_map.items()
-        if v["tokens"] > 0
+        if v["tokens"] > 0 or v["requests"] > 0 or v["cost_usd"] > 0
     ]
-    flows_list.sort(key=lambda x: x["tokens"], reverse=True)
+    flows_list.sort(key=lambda x: (-x["tokens"], x["provider_id"], x["agent_id"],
+                                    x["provider_label"], x["agent_label"]))
+    matrix_flows = flows_list[:512]
+    matrix_coverage = {
+        "complete": len(matrix_flows) == len(flows_list),
+        "shown_edges": len(matrix_flows),
+        "total_edges": len(flows_list),
+        "shown_tokens": sum(edge["tokens"] for edge in matrix_flows),
+        "total_tokens": sum(edge["tokens"] for edge in flows_list),
+        "shown_requests": sum(edge["requests"] for edge in matrix_flows),
+        "total_requests": sum(edge["requests"] for edge in flows_list),
+        "shown_estimated_attribution_tokens": sum(edge["estimated_attribution_tokens"] for edge in matrix_flows),
+        "total_estimated_attribution_tokens": sum(edge["estimated_attribution_tokens"] for edge in flows_list),
+        "shown_cost_usd": round(sum(edge["cost_usd"] for edge in matrix_flows), 4),
+        "total_cost_usd": round(sum(edge["cost_usd"] for edge in flows_list), 4),
+    }
 
     providers_final = finalize_group(providers_map)
     accounts_final = finalize_group(accounts_map)
-    heatmap = _compute_heatmap(now, norm_scope, norm_prov)
-    comparison = _compute_prev_comparison(since_ms, now, norm_scope, norm_prov, total_tok, summary_acc["requests"])
+    heatmap = _compute_heatmap(now, norm_scope, norm_prov, norm_model, norm_agent, norm_project, refresh=refresh)
+    comparison = _compute_prev_comparison(since_ms, now, norm_scope, norm_prov, total_tok,
+                                          summary_acc["requests"], norm_model, norm_agent, norm_project)
 
     result = {
         "window": norm_win,
@@ -2160,7 +2167,9 @@ def unified_summary(window: str = "7d", scope: str = "all", provider: str = "",
         "comparison": comparison,
         "heatmap": heatmap,
         "hourly_rhythm": rhythm,
-        "flows": flows_list[:200],
+        "flows": [edge for edge in flows_list[:24] if edge["tokens"] > 0],
+        "matrix_flows": matrix_flows,
+        "matrix_coverage": matrix_coverage,
         "series": series_list,
         "devices": finalize_group(devices_map),
         "agents": finalize_group(agents_map),
@@ -2180,16 +2189,37 @@ def unified_summary(window: str = "7d", scope: str = "all", provider: str = "",
 
 
 def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
-                   provider: str = "", device: str = "", q: str = "") -> dict:
+                   provider: str = "", device: str = "", q: str = "", before: str = "") -> dict:
     """Return Magpie-style high-density real-time invocation stream across HG gateway + all synced devices."""
     t0 = time.monotonic()
-    page = max(0, min(40, int(page or 0)))
+    page = max(0, min(79, int(page or 0)))
     page_size = max(10, min(100, int(page_size or 50)))
     fmode = (filter_mode or "all").strip().lower()
     prov_f = (provider or "").strip().lower()
     dev_f = (device or "").strip()
     q_low = (q or "").strip().lower()
-    scan = min(800, max(240, (page + 2) * page_size * 2))
+    scan = 800  # Fixed coverage, independent of displayed page or page size.
+    cursor = None
+    if before:
+        if len(before) > 48:
+            raise ValueError("invalid stream cursor")
+        ts, source_rank, rowid = map(int, before.split(":"))
+        if (source_rank not in (0, 1) or not 0 <= ts < 2**63
+                or not -2**63 <= rowid < 2**63):
+            raise ValueError("invalid stream cursor")
+        cursor = ts, source_rank, rowid
+
+    def _before(source_rank):
+        if cursor is None:
+            return "1", []
+        ts, rank, rid = cursor
+        if source_rank == rank:
+            return "timestamp_ms <= ? AND (timestamp_ms < ? OR rowid < ?)", [ts, ts, rid]
+        return ("timestamp_ms <= ?" if source_rank < rank else "timestamp_ms < ?"), [ts]
+
+    pulse_only = bool(cursor or fmode == "failed")
+    pulse_gateway, pulse_external = [], []
+    unread_sources = []
 
     prices: dict = {}
     if backend.HISTORY_DB.exists():
@@ -2223,7 +2253,7 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
                     ('auth_label_snapshot', 'auth_file_snapshot', 'auth_index', 'pool_account_id', 'decision_json')
                 )
                 sql = f"""
-                    SELECT timestamp_ms, COALESCE(provider,'') AS provider,
+                    SELECT rowid AS stream_rowid, timestamp_ms, COALESCE(provider,'') AS provider,
                            {req_m_expr} AS req_model, {m_expr} AS eff_model,
                            COALESCE(api_key_hash,'') AS api_key_hash,
                            {path_expr} AS req_path,
@@ -2234,58 +2264,83 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
                            latency_ms, ttft_ms, COALESCE(failed,0) AS failed,
                            {sc_expr} AS status_code, {fs_expr} AS fail_summary
                     FROM usage_events
-                    ORDER BY timestamp_ms DESC
-                    LIMIT ?
                 """
-                hg_rows_raw = [dict(r) for r in db.execute(sql, (scan,))]
+                order = "ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?"
+                clause, params = _before(1)
+                # Failure is a stored flag, unlike normalized provider, purpose,
+                # speed and cache metrics which need the Python row mapping.
+                failed = " AND COALESCE(failed,0) != 0" if fmode == "failed" else ""
+                hg_rows_raw = [dict(r) for r in db.execute(f"{sql} WHERE {clause}{failed} {order}", [*params, scan + 1])]
+                if pulse_only:
+                    pulse_gateway = [dict(r) for r in db.execute(f"{sql} {order}", [200])]
         except Exception:
             hg_rows_raw = []
+            unread_sources.append("gateway")
 
     # Load device metadata + recent app_breakdown window for enriching HG rows with exact business purpose
     dev_lookup: dict[str, dict] = {}
     bd_index: dict[str, list[tuple[int, str, str, int, int]]] = {}
     ext_rows_raw: list[dict] = []
-    with connect(readonly=True) as db:
-        if db is not None:
-            for d in db.execute("SELECT device_id, display_name, platform FROM devices").fetchall():
-                dev_lookup[d["device_id"]] = dict(d)
-            if hg_rows_raw:
-                min_ts = min(r["timestamp_ms"] for r in hg_rows_raw) - 30_000
-                max_ts = max(r["timestamp_ms"] for r in hg_rows_raw) + 240_000
-                ecols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
-                tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in ecols else "''"
-                for br in db.execute(
-                    f"SELECT timestamp_ms, agent, {tp_expr} AS tp, COALESCE(NULLIF(served_model,''), model) AS m, "
-                    "COALESCE(output_tokens,0) AS out_tok, COALESCE(input_tokens,0) AS in_tok "
-                    "FROM external_usage_events WHERE origin='app_breakdown' AND timestamp_ms BETWEEN ? AND ? "
-                    "ORDER BY timestamp_ms DESC LIMIT 2400",
-                    (min_ts, max_ts),
-                ):
-                    cm_b = canonical_model(br["m"]).lower()
-                    bd_index.setdefault(cm_b, []).append(
-                        (int(br["timestamp_ms"]), br["agent"], br["tp"], int(br["out_tok"] or 0), int(br["in_tok"] or 0))
-                    )
+    try:
+        with connect(readonly=True) as db:
+            if db is not None:
+                deadline = time.monotonic() + 6
+                db.set_progress_handler(lambda: int(time.monotonic() > deadline), 2000)
+                for d in db.execute("SELECT device_id, display_name, platform FROM devices").fetchall():
+                    dev_lookup[d["device_id"]] = dict(d)
+                if hg_rows_raw:
+                    min_ts = min(r["timestamp_ms"] for r in hg_rows_raw) - 30_000
+                    max_ts = max(r["timestamp_ms"] for r in hg_rows_raw) + 240_000
+                    ecols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
+                    tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in ecols else "''"
+                    for br in db.execute(
+                        f"SELECT timestamp_ms, agent, {tp_expr} AS tp, COALESCE(NULLIF(served_model,''), model) AS m, "
+                        "COALESCE(output_tokens,0) AS out_tok, COALESCE(input_tokens,0) AS in_tok "
+                        "FROM external_usage_events WHERE origin='app_breakdown' AND timestamp_ms BETWEEN ? AND ? "
+                        "ORDER BY timestamp_ms DESC LIMIT 2400",
+                        (min_ts, max_ts),
+                    ):
+                        cm_b = canonical_model(br["m"]).lower()
+                        bd_index.setdefault(cm_b, []).append(
+                            (int(br["timestamp_ms"]), br["agent"], br["tp"], int(br["out_tok"] or 0), int(br["in_tok"] or 0))
+                        )
 
-            if fmode != "gateway" and dev_f != "hg-gateway":
-                where = ["dedup_reason = ''"]
-                params: list = []
-                if dev_f:
-                    where.append("device_id = ?")
-                    params.append(dev_f)
-                params.append(scan)
-                ecols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
-                tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in ecols else "''"
-                sql_ext = f"""
-                    SELECT timestamp_ms, device_id, origin, agent, COALESCE(provider,'') AS provider,
-                           COALESCE(account,'') AS account, model, COALESCE(NULLIF(served_model,''), model) AS eff_model,
-                           input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
-                           cost_usd, duration_ms, ttft_ms, failed, status_code, session_id, {tp_expr} AS task_purpose
-                    FROM external_usage_events
-                    WHERE {' AND '.join(where)}
-                    ORDER BY timestamp_ms DESC
-                    LIMIT ?
-                """
-                ext_rows_raw = [dict(r) for r in db.execute(sql_ext, params)]
+                if fmode != "gateway" and dev_f != "hg-gateway":
+                    where = ["dedup_reason = ''"]
+                    params: list = []
+                    if dev_f:
+                        where.append("device_id = ?")
+                        params.append(dev_f)
+                    base_where = " AND ".join(where)
+                    clause, cursor_params = _before(0)
+                    failed = " AND COALESCE(failed,0) != 0" if fmode == "failed" else ""
+                    ecols = {r[1] for r in db.execute("PRAGMA table_info(external_usage_events)")}
+                    tp_expr = "COALESCE(task_purpose, '')" if "task_purpose" in ecols else "''"
+                    sql_ext = f"""
+                        SELECT rowid AS stream_rowid, timestamp_ms, device_id, origin, agent, COALESCE(provider,'') AS provider,
+                               COALESCE(account,'') AS account, model, COALESCE(NULLIF(served_model,''), model) AS eff_model,
+                               input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                               cost_usd, duration_ms, ttft_ms, failed, status_code, session_id, {tp_expr} AS task_purpose
+                        FROM external_usage_events
+                        WHERE {base_where}
+                    """
+                    order = "ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?"
+                    ext_rows_raw = [dict(r) for r in db.execute(f"{sql_ext} AND {clause}{failed} {order}", [*params, *cursor_params, scan + 1])]
+                    if pulse_only:
+                        pulse_external = [dict(r) for r in db.execute(f"{sql_ext} {order}", [*params, 200])]
+    except sqlite3.Error:
+        ext_rows_raw = []
+        unread_sources.append("local")
+
+    def _key(row, rank):
+        return int(row["timestamp_ms"]), rank, int(row["stream_rowid"])
+
+    merged = sorted([(_key(r, 1), r) for r in hg_rows_raw]
+                    + [(_key(r, 0), r) for r in ext_rows_raw],
+                    key=lambda item: item[0], reverse=True)
+    truncated = len(merged) > scan
+    merged = merged[:scan]
+    next_before = ":".join(map(str, merged[-1][0])) if truncated else None
 
     def _calc_speed(out_tok: int, dur_ms: int | None, ttft_ms: int | None) -> float | None:
         if out_tok < 20 or not dur_ms or dur_ms <= 0:
@@ -2295,7 +2350,9 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
             return None
         return round(out_tok * 1000.0 / gen_ms, 1)
 
-    for r in hg_rows_raw:
+    for key, r in merged:
+        if key[1] == 0:
+            continue
         eff_model = r["eff_model"] or "unknown"
         cm = canonical_model(eff_model)
         pid, plabel = resolve_provider(r["provider"], "", eff_model)
@@ -2358,7 +2415,7 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
         cost = _estimate_model_cost(eff_model, inp, out, cr, cw, prices)
         dur = _opt_int(r["latency_ms"])
         ttft = _opt_int(r["ttft_ms"])
-        rows.append({
+        rows.append((key, {
             "ts_ms": ts_cur,
             "channel": "gateway",
             "device_id": "hg-gateway",
@@ -2388,9 +2445,11 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
             "failed": bool(r["failed"]),
             "status_code": r["status_code"],
             "fail_summary": r["fail_summary"] or "",
-        })
+        }))
 
-    for r in ext_rows_raw:
+    for key, r in merged:
+        if key[1] == 1:
+            continue
         ag_label = normalize_agent(r["agent"], r["eff_model"])
         eff_model = r["eff_model"] or "unknown"
         cm = canonical_model(eff_model)
@@ -2407,7 +2466,7 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
             cost = _estimate_model_cost(eff_model, inp, out, cr, cw, prices)
         dur = _opt_int(r["duration_ms"])
         ttft = _opt_int(r["ttft_ms"])
-        rows.append({
+        rows.append((key, {
             "ts_ms": int(r["timestamp_ms"]),
             "channel": "local",
             "device_id": r["device_id"],
@@ -2436,12 +2495,29 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
             "failed": bool(r["failed"]),
             "status_code": r["status_code"],
             "fail_summary": "",
-        })
+        }))
 
-    rows.sort(key=lambda x: x["ts_ms"], reverse=True)
+    rows = [r for _, r in sorted(rows, key=lambda item: item[0], reverse=True)]
 
-    # Compute instant health pulse over newest 200 calls (unfiltered) so user immediately sees if anything is wrong
-    sample = rows[:200]
+    # Health stays on the newest unfiltered 200 calls of the selected sources,
+    # even when browsing an older slice or pushing failure filtering into SQL.
+    if pulse_only:
+        def _pulse_row(r, rank):
+            inp, cr, cw, out = (int(r[k] or 0) for k in
+                (("inp", "cr", "cw", "out_tok") if rank else
+                 ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")))
+            total = inp + cr + cw
+            dur = _opt_int(r["latency_ms" if rank else "duration_ms"])
+            return {"input_total": total, "failed": bool(r["failed"]), "duration_ms": dur,
+                    "cache_hit_rate": round(cr * 100.0 / total, 2) if total > 0 else None,
+                    "tok_per_sec": _calc_speed(out, dur, _opt_int(r["ttft_ms"]))}
+
+        newest = sorted([(_key(r, 1), r) for r in pulse_gateway]
+                        + [(_key(r, 0), r) for r in pulse_external],
+                        key=lambda item: item[0], reverse=True)
+        sample = [_pulse_row(r, key[1]) for key, r in newest[:200]]
+    else:
+        sample = rows[:200]
     sn = len(sample)
     s_fail = sum(1 for x in sample if x["failed"])
     s_slow = sum(1 for x in sample if (x["duration_ms"] or 0) >= 30_000)
@@ -2456,7 +2532,7 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
         "slow": s_slow,
         "low_cache": s_low_cache,
         "low_speed": s_low_spd,
-        "success_rate": round((sn - s_fail) * 100.0 / sn, 1) if sn else 100.0,
+        "success_rate": round((sn - s_fail) * 100.0 / sn, 1) if sn else None,
         "p95_duration_ms": durs[int(len(durs) * 0.95)] if durs else None,
         "median_tok_per_sec": spds[len(spds) // 2] if spds else None,
         "avg_cache_hit_rate": round(sum(hits) / len(hits), 1) if hits else None,
@@ -2491,6 +2567,13 @@ def unified_stream(page: int = 0, page_size: int = 50, filter_mode: str = "all",
         "page": page,
         "page_size": page_size,
         "total": len(filtered),
+        "coverage": {
+            "truncated": truncated,
+            "next_before": next_before,
+            "counts_are_partial": bool(cursor or truncated or unread_sources),
+            "scan_limit_per_source": scan,
+            "unread_sources": unread_sources,
+        },
         "has_more": start + page_size < len(filtered),
         "query_ms": round((time.monotonic() - t0) * 1000, 1),
         "pulse": pulse,
