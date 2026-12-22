@@ -876,9 +876,8 @@ class FrontendWorkspaceTests(unittest.TestCase):
         self.assertIn('class="mx"', views['usage-consumers'])
         self.assertIn('data-cmode="sunburst"', views['usage-consumers'])
         self.assertIn('自有业务系统', views['usage-consumers'])
-        self.assertIn('ku-figs', views['usage-consumers'])
-        self.assertIn('ku-act-cell', views['usage-consumers'])
-        self.assertIn('ku-tod-bar', views['usage-consumers'])
+        for part in ('用在哪里', '什么时候用', 'id="ec-heatmap"', 'id="ec-rhythm"', 'data-narrow="model"'):
+            self.assertIn(part, views['usage-consumers'])
         self.assertIn('同学外部分享', views['usage-consumers'])
         self.assertIn('应用甲', views['consumersL2'])
         self.assertIn('曲绘文案与构图', views['consumersL3'])

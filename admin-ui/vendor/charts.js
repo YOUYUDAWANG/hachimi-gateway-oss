@@ -201,7 +201,7 @@
     const th = theme();
     const isCost = metric === 'cost', isReq = metric === 'requests';
     const valOf = s => isCost ? Number((s.estimated_usd || 0).toFixed(4)) : isReq ? (s.requests || 0) : (s.tokens || 0);
-    const clock = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit' });
+    const clock = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
     const labels = series.map(s => d.bucket_mode === 'hour' ? clock(Number(s.bucket)) : String(s.bucket).slice(5));
     const accent = th.colors[0];
     const hasZoom = series.length > 24;
@@ -214,7 +214,7 @@
     const weekendAreas = [];
     if (d.bucket_mode !== 'hour') {
       series.forEach((s, idx) => {
-        const dt = new Date(String(s.bucket) + 'T00:00:00+09:00');
+        const dt = new Date(String(s.bucket) + 'T00:00:00');
         const wd = dt.getDay();
         if (wd === 0 || wd === 6) {
           weekendAreas.push([{ xAxis: idx }, { xAxis: idx }]);
@@ -310,13 +310,18 @@
       animation: th.anim,
       animationDuration: 280,
       legend: showLegend ? {
+        type: 'scroll',
         top: 0,
         right: 4,
         icon: 'circle',
         itemWidth: 8,
         itemHeight: 8,
         itemGap: 12,
-        textStyle: { color: th.muted, fontSize: 11 }
+        textStyle: { color: th.muted, fontSize: 11 },
+        pageTextStyle: { color: th.muted, fontSize: 11 },
+        pageIconColor: th.muted,
+        pageIconInactiveColor: th.line,
+        pageIconSize: 10
       } : { show: false },
       grid: { left: 50, right: 12, top: showLegend ? 32 : 16, bottom: hasZoom ? 48 : 26 },
       tooltip: {
@@ -408,12 +413,11 @@
     }, true);
   }
 
-  function renderRhythm(domId, d) {
+  function renderRhythm(domId, d, highlight = []) {
     const rhythm = d.hourly_rhythm || [];
     const chart = mount(domId);
     if (!chart || !rhythm.length) return;
     const th = theme();
-    const maxVal = Math.max(1, ...rhythm.map(r => r.tokens || 0));
     chart.setOption({
       animation: th.anim,
       animationDuration: 300,
@@ -425,7 +429,7 @@
           const r = rhythm[items?.[0]?.dataIndex ?? 0];
           if (!r) return '';
           const h = String(r.hour).padStart(2, '0');
-          return `<strong>${h}:00 – ${h}:59 JST</strong><br/>总消耗 <b>${compact(r.tokens)}</b> · <b>${num(r.requests)}</b> 次`;
+          return `<strong>${h}:00 – ${h}:59</strong><br/>总消耗 <b>${compact(r.tokens)}</b> · <b>${num(r.requests)}</b> 次`;
         }
       },
       xAxis: {
@@ -447,7 +451,7 @@
         data: rhythm.map(r => ({
           value: r.tokens || 0,
           itemStyle: {
-            color: r.tokens >= maxVal * 0.85 ? th.colors[0] : (th.dark ? 'rgba(96,165,250,0.38)' : 'rgba(37,99,235,0.28)'),
+            color: highlight.includes(r.hour) ? th.colors[0] : th.hm[1],
             borderRadius: [3, 3, 0, 0]
           }
         }))

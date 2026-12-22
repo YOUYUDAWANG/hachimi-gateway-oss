@@ -11,9 +11,9 @@ let streamKey = '', streamPending = '', streamGeneration = 0, streamDevices = []
 let inputComposing = false;
 let chartMetric = 'tokens';
 let uFilters = { model: '', project: '', agent: '' };
-let uBdTab = 'model', uTrendStack = 'agent', uBdExpanded = false;
+let splitBy = '', splitAll = false, uTrendStack = 'agent';
 // Consumer 3-level drill-down: { catId: '' | 'coding' | 'biz' | 'external' | 'shared', appId: '' }
-let cDrill = { catId: '', appId: '' }, cMode = 'matrix', cSubTab = 'hierarchy';
+let cDrill = { catId: '', appId: '' }, cMode = 'matrix';
 // Provider 2-level drill-down: { provId: '', provLabel: '', tab: 'accounts' | 'models' }
 let pDrill = { provId: '', provLabel: '', tab: 'accounts' }, pMode = 'matrix';
 // Accounts & System subtabs
@@ -1813,345 +1813,142 @@ function getConsumerLevelData(d) {
 }
 
 
-const KU_PALETTE = ['#46637f', '#4c756a', '#a87c4f', '#9e5c5c', '#6e6087', '#4b7485', '#6b6d6b', '#8f6b53'];
-const KU_WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
-const KU_WEEKDAYS_FULL = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-
-function kuFormatBucketLabel(d, bucket) {
-  if (d?.bucket_mode === 'hour') {
-    const dt = new Date(Number(bucket));
-    if (!Number.isNaN(dt.getTime())) {
-      return dt.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
-    }
-  }
-  return String(bucket || '');
-}
-
-function kuMinibarsHtml(d, metricKey) {
-  const raw = (d?.series || []).slice(-14);
-  if (raw.length < 2) return '';
-  const vals = raw.map(s => metricKey === 'cost' ? Number(s.estimated_usd || 0) : metricKey === 'requests' ? Number(s.requests || 0) : Number(s.tokens || 0));
-  const max = Math.max(1e-9, ...vals);
-  return `<div class="ku-minibars" aria-hidden="true">${vals.map((v, i) => {
-    const h = v > 0 ? Math.max(10, Math.round((v / max) * 100)) : 8;
-    const lbl = kuFormatBucketLabel(d, raw[i].bucket);
-    const valText = metricKey === 'cost' ? money(v) : metricKey === 'requests' ? `${num(v)} 次` : tokens(v);
-    return `<span class="ku-minibar ${i === vals.length - 1 ? 'is-last' : ''}" data-height="${h}" data-tip="${esc(lbl)} · ${esc(valText)}"></span>`;
-  }).join('')}</div>`;
-}
-
-function kuCacheMixHtml(x) {
-  const inU = Math.max(0, Number(x.uncached_input ?? Math.max(0, (x.input || 0) - (x.cache_write || 0))) || 0);
-  const cw = Math.max(0, Number(x.cache_write || 0));
-  const cr = Math.max(0, Number(x.cache_read || 0));
-  const out = Math.max(0, Number(x.output || 0));
-  const tot = Math.max(1, inU + cw + cr + out);
-  const segs = [
-    ['in', '未缓存输入', inU],
-    ['cw', '缓存写入', cw],
-    ['cr', '缓存读取', cr],
-    ['out', '有效输出', out]
-  ].filter(([, , v]) => v > 0);
-  if (!segs.length) return '';
-  return `<div class="ku-mix" role="img" aria-label="Token 构成比例">${segs.map(([k, name, v]) => {
-    const pctW = Math.max(4, Math.round((v / tot) * 100));
-    return `<span class="ku-mix-seg" data-mix="${k}" data-width="${pctW}" data-tip="${esc(name)}：${esc(tokens(v))} (${((v / tot) * 100).toFixed(1)}%)"></span>`;
-  }).join('')}</div>`;
-}
-
-function kuFilterChipsHtml() {
-  const chips = [];
-  if (unifiedScope.startsWith('device:') && view === 'usage-consumers') {
-    const devId = unifiedScope.slice(7);
-    const devMeta = (unifiedData?.registered_devices || []).find(x => x.device_id === devId);
-    chips.push({ kind: 'device', label: '设备', value: devMeta?.display_name || devId, mono: false });
-  }
-  if (view === 'usage-providers' && unifiedProvider) chips.push({ kind: 'provider', label: '供给', value: provider(unifiedProvider), mono: false });
-  if (uFilters.model) chips.push({ kind: 'model', label: '模型', value: uFilters.model, mono: true });
-  if (uFilters.project) chips.push({ kind: 'project', label: '项目', value: uFilters.project, mono: false });
-  if (uFilters.agent) chips.push({ kind: 'agent', label: '工具', value: uFilters.agent, mono: false });
-  if (!chips.length) return '';
-  return `<div class="ku-drill" aria-label="当前下钻筛选">
-    ${chips.map(c => `<button type="button" class="ku-chip" data-ku-clear="${esc(c.kind)}" title="移除「${esc(c.value)}」筛选">
-      <span class="ku-chip-kind">${esc(c.label)}</span>
-      <span class="ku-chip-val ${c.mono ? 'mono' : ''}">${esc(c.value)}</span>
-      <span class="ku-chip-x" aria-hidden="true">×</span>
-    </button>`).join('')}
-    ${chips.length > 1 ? '<button type="button" class="ku-drill-clear" data-ku-clear="all">清除筛选</button>' : ''}
-  </div>`;
-}
+// --- 用量页：平均值、筛选、排行、时间分布 ---
+const usageMetrics = {
+  tokens: { field: 'tokens', label: 'Token', show: v => tokens(v) },
+  requests: { field: 'requests', label: '调用', show: v => num(v) },
+  cost: { field: 'estimated_usd', label: '费用', show: v => money(v) },
+};
+const tokenParts = [
+  ['cache_read', '缓存读取'], ['uncached_input', '未缓存输入'], ['output', '输出'], ['cache_write', '缓存写入'],
+];
+const usageSplits = [['models', '模型', 'model'], ['projects', '项目', 'project'], ['agents', '工具', 'agent'], ['devices', '设备', 'device'], ['parts', 'Token 类型', '']];
+const splitTopRows = 8;
 
 function attributionNotice(d) {
   return d.matrix_coverage?.total_estimated_attribution_tokens > 0
     ? '<p class="read-status muted">部分业务归因是依照实际网关用量上限分配的估算，不是逐请求匹配；总量不重复累加。</p>' : '';
 }
-function kuFiguresHtml(d, isProvider = false) {
-  const x = d.summary || {}, cmp = d.comparison || {};
-  const daysN = Math.max(1, (d.series || []).length || (unifiedWindow === 'today' || unifiedWindow === '1d' ? 1 : unifiedWindow === '30d' ? 30 : unifiedWindow === '90d' ? 90 : 7));
-  const avgDailyTok = (x.tokens || 0) / daysN;
-  const tokPerReq = x.requests > 0 ? Math.round((x.tokens || 0) / x.requests) : 0;
-  const costPerReq = x.requests > 0 && Number.isFinite(x.estimated_usd) ? x.estimated_usd / x.requests : null;
-  const unpricedTok = Number(x.unpriced_tokens || 0);
-  const okRate = x.requests > 0 ? ((1 - (x.failed || 0) / x.requests) * 100).toFixed(1) + '%' : '—';
-  const winTxt = winLabels[unifiedWindow] || '7 天';
-  return `<section class="ku-figs" aria-label="核心用量概览">
-    <article class="ku-fig">
-      <div class="ku-fig-top">
-        <span class="ku-fig-name">${isProvider ? '总供给 Token' : '总消耗 Token'} ${deltaTag(cmp.tokens_delta_pct)}</span>
-        <span class="ku-fig-cap">${esc(winTxt)}</span>
-      </div>
-      <div class="ku-fig-mid">
-        <span class="ku-fig-val">${tokens(x.tokens)}</span>
-        ${kuMinibarsHtml(d, 'tokens')}
-      </div>
-      <div class="ku-fig-foot">
-        <span>净入 ${tokens(x.input)} · 出 ${tokens(x.output)}</span>
-        <span>日均 <b>${tokens(avgDailyTok)}</b></span>
-      </div>
-    </article>
 
-    <article class="ku-fig">
-      <div class="ku-fig-top">
-        <span class="ku-fig-name">调用次数 ${deltaTag(cmp.requests_delta_pct)}</span>
-        <span class="ku-fig-cap">${esc(winTxt)}</span>
-      </div>
-      <div class="ku-fig-mid">
-        <span class="ku-fig-val">${num(x.requests)}</span>
-        ${kuMinibarsHtml(d, 'requests')}
-      </div>
-      <div class="ku-fig-foot">
-        <span>均值 <b>${tokens(tokPerReq)}</b> / 次</span>
-        <span>成功 ${okRate}${x.tok_per_sec ? ` · ${tokRate(x.tok_per_sec)}` : ''}</span>
-      </div>
-    </article>
-
-    <article class="ku-fig">
-      <div class="ku-fig-top">
-        <span class="ku-fig-name">${isProvider ? '供给等效价值' : '等效 API 费用'} ${tip('按官方模型公开单价估算，非订阅实际扣费')}</span>
-        <span class="ku-fig-cap">${esc(winTxt)}</span>
-      </div>
-      <div class="ku-fig-mid">
-        <span class="ku-fig-val">${money(x.estimated_usd)}</span>
-        ${kuMinibarsHtml(d, 'cost')}
-      </div>
-      <div class="ku-fig-foot">
-        <span>${costPerReq != null ? `单次 <b>${money(costPerReq)}</b>` : `已计价 ${num(x.priced_requests)} / ${num(x.requests)}`}</span>
-        ${unpricedTok > 0 ? `<span class="ku-fig-hint" data-tip="部分模型暂无公开单价，按 Token 计入总消耗但不计入美元估算">含 ${tokens(unpricedTok)} 未计价</span>` : `<span>${x.provider_count || 0} 平台 · ${x.account_count || 0} 账号</span>`}
-      </div>
-    </article>
-
-    <article class="ku-fig">
-      <div class="ku-fig-top">
-        <span class="ku-fig-name">缓存命中与构成</span>
-        <span class="ku-fig-cap">4 项占比</span>
-      </div>
-      <div class="ku-fig-mid">
-        <span class="ku-fig-val">${x.cache_hit_rate != null ? `${x.cache_hit_rate}%` : '—'}</span>
-        ${kuCacheMixHtml(x)}
-      </div>
-      <div class="ku-fig-foot">
-        <span>${x.cache_savings_usd ? `省下 <span class="ku-fig-saved">${money(x.cache_savings_usd)}</span>` : `读取 ${tokens(x.cache_read)}`}</span>
-        <span>${x.cache_savings_usd ? `读 ${tokens(x.cache_read)} · 写 ${tokens(x.cache_write)}` : `写入 ${tokens(x.cache_write)}`}</span>
-      </div>
-    </article>
-  </section>`;
+function activeUsageFilter(kind) {
+  if (kind === 'device') return view === 'usage-consumers' && unifiedScope.startsWith('device:') ? unifiedScope.slice(7) : '';
+  if (kind === 'provider') return view === 'usage-providers' ? unifiedProvider : '';
+  return uFilters[kind] || '';
 }
 
-function kuDonutSvg(rows, metricKey) {
-  const valOf = r => metricKey === 'cost' ? Number(r.estimated_usd || 0) : metricKey === 'requests' ? Number(r.requests || 0) : Number(r.tokens || 0);
-  const total = rows.reduce((s, r) => s + Math.max(0, valOf(r)), 0);
-  if (total <= 0) return '<svg class="ku-donut" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="13.5" fill="none" stroke="currentColor" stroke-opacity="0.12" stroke-width="5"/></svg>';
-  const circ = 2 * Math.PI * 13.5;
-  let offset = 0;
-  const arcs = rows.slice(0, 7).map((r, idx) => {
-    const v = Math.max(0, valOf(r));
-    const len = (v / total) * circ;
-    const col = r.color || KU_PALETTE[idx % KU_PALETTE.length];
-    const el = `<circle cx="18" cy="18" r="13.5" fill="none" stroke="${esc(col)}" stroke-width="5" stroke-dasharray="${len.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"/>`;
-    offset += len;
-    return el;
-  });
-  return `<svg class="ku-donut" viewBox="0 0 36 36" aria-hidden="true">${arcs.join('')}</svg>`;
+function setUsageFilter(kind, value) {
+  if (kind === 'device') unifiedScope = value ? `device:${value}` : 'all';
+  else if (kind === 'provider') {
+    unifiedProvider = value;
+    if (!value) pDrill = { provId: '', provLabel: '', tab: 'accounts' };
+  } else if (Object.hasOwn(uFilters, kind)) uFilters[kind] = value;
 }
 
-function kuBreakdownHtml(d, isProvider = false) {
+function usageFilterLine() {
+  const names = { device: '设备', provider: '供给', model: '模型', project: '项目', agent: '工具' };
+  const on = Object.keys(names).filter(activeUsageFilter);
+  if (!on.length) return '';
+  const shown = kind => {
+    const value = activeUsageFilter(kind);
+    if (kind === 'provider') return provider(value);
+    if (kind === 'device') return (unifiedData?.registered_devices || []).find(x => x.device_id === value)?.display_name || value;
+    return value;
+  };
+  return `<p class="usage-filter">现在只看${on.map(kind =>
+    `<button type="button" data-unfilter="${kind}" aria-label="取消${names[kind]}筛选：${esc(shown(kind))}">${names[kind]} <b>${esc(shown(kind))}</b><span aria-hidden="true">✕</span></button>`).join('')}${
+    on.length > 1 ? '<button type="button" class="text-btn" data-unfilter="all">全部取消</button>' : ''}</p>`;
+}
+
+// 顶部三个大数字之下的一行平均值；大数字里已有的不再重复。
+function usageAverages(d) {
+  const x = d.summary || {}, slots = (d.series || []).length, calls = Number(x.requests) || 0;
+  const items = [
+    [d.bucket_mode === 'hour' ? '活跃时均' : '活跃日均', slots ? tokens((x.tokens || 0) / slots) : '—'],
+    ['平均每次', calls ? tokens((x.tokens || 0) / calls) : '—'],
+    ['每次费用', calls && Number.isFinite(x.estimated_usd) ? money(x.estimated_usd / calls) : '—'],
+  ];
+  if (view === 'usage-providers') items.push(['调用', `${num(calls)} 次`], ['成功率', calls ? `${((1 - (x.failed || 0) / calls) * 100).toFixed(1)}%` : '—']);
+  else items.push(['缓存命中', x.cache_hit_rate != null ? `${x.cache_hit_rate}%` : '—']);
+  if (x.cache_savings_usd) items.push(['缓存省下', money(x.cache_savings_usd)]);
+  if (x.unpriced_tokens > 0) items.push([`未计价 ${tip('这些模型没有公开单价：Token 计入总量，费用里不含它们')}`, tokens(x.unpriced_tokens)]);
+  return `<dl class="usage-averages">${items.map(([name, value]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
+}
+
+function usageSplitRows(d, source) {
   const x = d.summary || {};
-  const tabs = isProvider
-    ? [['provider', '供给'], ['account', '账号'], ['model', '模型'], ['type', '构成']]
-    : [['model', '模型'], ['project', '项目'], ['agent', '工具'], ['device', '设备'], ['type', '构成']];
-  const validTab = tabs.some(([id]) => id === uBdTab) ? uBdTab : tabs[0][0];
+  if (source !== 'parts') return d[source] || [];
+  const amount = { ...x, uncached_input: x.uncached_input ?? Math.max(0, (x.input || 0) - (x.cache_write || 0)) };
+  return tokenParts.map(([id, label]) => ({ id, label, tokens: Number(amount[id]) || 0 })).filter(r => r.tokens > 0);
+}
 
-  let rows = [];
-  let drillKind = '';
-  if (validTab === 'model') {
-    drillKind = 'model';
-    rows = (d.models || []).map(r => ({ id: r.id, label: r.label, tokens: r.tokens, requests: r.requests, estimated_usd: r.estimated_usd, share: r.share }));
-  } else if (validTab === 'project') {
-    drillKind = 'project';
-    rows = (d.projects || []).map(r => ({ id: r.id, label: r.label, tokens: r.tokens, requests: r.requests, estimated_usd: r.estimated_usd, share: r.share }));
-  } else if (validTab === 'agent') {
-    drillKind = 'agent';
-    rows = (d.agents || []).map(r => ({ id: r.label, label: r.label, tokens: r.tokens, requests: r.requests, estimated_usd: r.estimated_usd, share: r.share }));
-  } else if (validTab === 'device') {
-    drillKind = 'device';
-    rows = (d.devices || []).map(r => ({ id: r.id, label: r.label, tokens: r.tokens, requests: r.requests, estimated_usd: r.estimated_usd, share: r.share }));
-  } else if (validTab === 'provider') {
-    drillKind = 'provider';
-    rows = (d.providers || []).map(r => ({ id: r.id, label: r.label, tokens: r.tokens, requests: r.requests, estimated_usd: r.estimated_usd, share: r.share }));
-  } else if (validTab === 'account') {
-    rows = (d.accounts || []).map(r => ({ id: r.id, label: r.label, tokens: r.tokens, requests: r.requests, estimated_usd: r.estimated_usd, share: r.share }));
-  } else {
-    const inU = Math.max(0, Number(x.uncached_input ?? Math.max(0, (x.input || 0) - (x.cache_write || 0))) || 0);
-    const cw = Math.max(0, Number(x.cache_write || 0));
-    const cr = Math.max(0, Number(x.cache_read || 0));
-    const out = Math.max(0, Number(x.output || 0));
-    const den = Math.max(1, inU + cw + cr + out);
-    rows = [
-      { id: 'cr', label: '缓存读取', tokens: cr, requests: x.requests, estimated_usd: null, share: (cr / den) * 100, color: '#4c756a' },
-      { id: 'in', label: '未缓存输入', tokens: inU, requests: x.requests, estimated_usd: null, share: (inU / den) * 100, color: '#46637f' },
-      { id: 'out', label: '有效输出', tokens: out, requests: x.requests, estimated_usd: null, share: (out / den) * 100, color: '#6e6087' },
-      { id: 'cw', label: '缓存写入', tokens: cw, requests: x.requests, estimated_usd: null, share: (cw / den) * 100, color: '#a87c4f' },
-    ].filter(r => r.tokens > 0);
-  }
-
-  const metricKey = validTab === 'type' ? 'tokens' : chartMetric;
-  const valFmt = r => metricKey === 'cost' ? money(r.estimated_usd) : metricKey === 'requests' ? `${num(r.requests)} 次` : tokens(r.tokens);
-  const sumText = metricKey === 'cost' ? money(x.estimated_usd) : metricKey === 'requests' ? `${num(x.requests)} 次` : tokens(x.tokens);
-  const shown = uBdExpanded ? rows : rows.slice(0, 7);
-
-  return `<section class="ku-card ku-span-4 ku-bd" aria-label="构成明细">
-    <header class="ku-card-head">
-      <div class="ku-card-title"><h3>构成明细</h3></div>
-      <div class="seg" role="tablist" aria-label="分组维度">
-        ${tabs.map(([id, lb]) => `<button type="button" role="tab" aria-selected="${validTab === id}" class="seg-btn ${validTab === id ? 'active' : ''}" data-kubd="${id}">${lb}</button>`).join('')}
-      </div>
-    </header>
-    <div class="ku-bd-top">
-      ${kuDonutSvg(rows, metricKey)}
-      <div class="ku-bd-sum">
-        <strong>${esc(sumText)}</strong>
-        <span>${validTab === 'type' ? '按 Token 构成拆解' : `共 ${rows.length} 项 · 点击可下钻筛选`}</span>
-      </div>
+function usageSplit(d) {
+  const [source, , kind] = usageSplits.find(([id]) => id === splitBy) || usageSplits[0];
+  const isParts = source === 'parts', by = usageMetrics[isParts ? 'tokens' : chartMetric];
+  const amount = r => Number(r[by.field]) || 0;
+  const rows = [...usageSplitRows(d, source)].sort((a, b) => amount(b) - amount(a));
+  const whole = isParts ? rows.reduce((sum, r) => sum + amount(r), 0) : Number(d.summary?.[by.field]) || 0;
+  const columns = isParts ? [usageMetrics.tokens] : Object.values(usageMetrics);
+  const line = r => {
+    const share = whole > 0 ? Math.min(100, amount(r) / whole * 100) : null;
+    const id = kind === 'agent' ? r.label : r.id, picked = Boolean(kind) && activeUsageFilter(kind) === id;
+    const cells = `<span class="split-name">${esc(r.label)}</span>
+      <span class="split-bar"><i data-width="${share ?? 0}"></i></span>
+      ${columns.map(c => `<span class="split-num ${c === by ? 'is-main' : ''}">${c.show(r[c.field])}</span>`).join('')}
+      <span class="split-num split-share">${share == null ? '—' : `${pct(share)}%`}</span>`;
+    return `<li>${kind
+      ? `<button type="button" class="split-row" data-narrow="${kind}" data-narrow-to="${esc(id)}" aria-pressed="${picked}">${cells}</button>`
+      : `<div class="split-row">${cells}</div>`}</li>`;
+  };
+  return `<section class="usage-part ${isParts ? 'is-parts' : ''}">
+    <div class="section-head"><h2>用在哪里</h2>
+      <div class="seg" role="group" aria-label="排行方式">${usageSplits.map(([id, name]) =>
+        `<button type="button" class="seg-btn ${id === source ? 'active' : ''}" data-split-by="${id}" aria-pressed="${id === source}">${name}</button>`).join('')}</div>
     </div>
-    <div class="ku-bd-list">
-      ${shown.length ? shown.map((r, idx) => {
-        const col = r.color || KU_PALETTE[idx % KU_PALETTE.length];
-        const fillPct = Math.max(0, Math.min(100, Number(r.share) || 0));
-        const isActive = (drillKind === 'model' && uFilters.model === r.id)
-          || (drillKind === 'project' && uFilters.project === r.id)
-          || (drillKind === 'agent' && uFilters.agent === r.id)
-          || (drillKind === 'device' && unifiedScope === 'device:' + r.id)
-          || (drillKind === 'provider' && unifiedProvider === r.id);
-        const drillAttr = drillKind ? `data-ku-drill="${drillKind}" data-ku-val="${esc(r.id)}"` : '';
-        return `<button type="button" class="ku-bd-row ${drillKind ? 'is-clickable' : ''} ${isActive ? 'is-active' : ''}" ${drillAttr}>
-          <span class="ku-bd-fill" data-width="${fillPct}"></span>
-          <span class="ku-bd-dot" data-bg="${esc(col)}"></span>
-          <span class="ku-bd-lbl" title="${esc(r.label)}">${esc(r.label)}</span>
-          <span class="ku-bd-val">${esc(valFmt(r))}</span>
-          <span class="ku-bd-pct">${pct(r.share)}%</span>
-        </button>`;
-      }).join('') : '<div class="empty">当前维度暂无记录</div>'}
-    </div>
-    ${rows.length > 7 ? `<button type="button" class="ku-bd-more" id="ku-bd-toggle">${uBdExpanded ? '收起至前 7 项' : `展开全部 ${rows.length} 项`}</button>` : ''}
+    ${rows.length ? `<div class="split-row split-head" aria-hidden="true"><span>${kind ? '点一行只看它' : ''}</span><span class="split-bar"></span>${
+      columns.map(c => `<span class="split-num ${c === by ? 'is-main' : ''}">${c.label}</span>`).join('')}<span class="split-num">占比</span></div>
+    <ol class="split-list">${(splitAll ? rows : rows.slice(0, splitTopRows)).map(line).join('')}</ol>
+    ${rows.length > splitTopRows ? `<button type="button" class="text-btn" id="split-all">${splitAll ? '只看前几项' : `还有 ${rows.length - splitTopRows} 项`}</button>` : ''}`
+    : '<div class="empty">这段时间没有记录</div>'}
   </section>`;
 }
 
-function kuHeatmapHtml(d) {
-  if (!d.heatmap || !Array.isArray(d.heatmap.days)) return `<section class="stage"><h2>近 13 周活跃热力</h2><div class="empty" role="status">热力数据暂不可用，未计算连续活跃天数。</div></section>`;
-  const hm = d.heatmap || {};
-  const days = hm.days || [];
-  const todayStr = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
-  const firstPad = days.length ? ((Number(days[0].weekday) || 0) % 7) : 0;
-  const cells = [];
-  for (let i = 0; i < firstPad; i++) cells.push(null);
-  for (const c of days) cells.push(c);
-  const cols = Math.max(1, Math.ceil(cells.length / 7));
-  const months = [];
-  for (let col = 0; col < cols; col++) {
-    const cell = cells[col * 7] || cells.slice(col * 7, col * 7 + 7).find(Boolean);
-    if (!cell || !cell.date) continue;
-    const dayNum = Number(cell.date.slice(8, 10));
-    if (dayNum <= 7 || col === 0) {
-      const mText = `${Number(cell.date.slice(5, 7))}月`;
-      if (!months.length || (col - months[months.length - 1].col >= 2 && months[months.length - 1].text !== mText)) {
-        months.push({ col, text: mText });
-      }
+// 最短的一段连续钟点，合计达到全天一半；允许跨零点。
+function busiestStretch(hourly) {
+  const byHour = Array(24).fill(0);
+  for (const r of hourly || []) byHour[r.hour] += Number(r.tokens) || 0;
+  const total = byHour.reduce((sum, v) => sum + v, 0);
+  if (!total) return null;
+  for (let length = 1; length <= 24; length++) {
+    let best = null;
+    for (let start = 0; start < 24; start++) {
+      const hours = Array.from({ length }, (_, i) => (start + i) % 24);
+      const held = hours.reduce((sum, h) => sum + byHour[h], 0);
+      if (!best || held > best.held) best = { hours, held };
     }
+    if (best.held * 2 >= total) return { hours: best.hours, share: best.held / total * 100, peak: byHour.indexOf(Math.max(...byHour)) };
   }
-  const peakWd = hm.peak_weekday;
-  const peakWdText = peakWd ? KU_WEEKDAYS_FULL[peakWd.weekday] || '—' : '—';
-  return `<section class="ku-card ku-span-8 ku-act" aria-label="活跃热力图">
-    <header class="ku-card-head">
-      <div class="ku-card-title">
-        <h3>近 13 周活跃热力</h3>
-        <span class="ku-meta">活跃 ${hm.active_days || 0} / ${hm.total_days || days.length || 91} 天</span>
-      </div>
-      <span class="ku-act-legend" aria-hidden="true">少 <i data-v="0"></i><i data-v="1"></i><i data-v="2"></i><i data-v="3"></i><i data-v="4"></i> 多</span>
-    </header>
-    ${days.length ? `<div class="ku-heat-wrap">
-      <div class="ku-heat-wd" aria-hidden="true"><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span></div>
-      <div class="ku-heat-cols">
-        <div class="ku-heat-months" aria-hidden="true">${months.map(m => `<span data-left="${((m.col / cols) * 100).toFixed(2)}">${esc(m.text)}</span>`).join('')}</div>
-        <div class="ku-heat-grid">
-          ${cells.map(c => !c ? '<span class="ku-act-cell" data-empty="1"></span>' : `<button type="button" class="ku-act-cell" data-v="${c.level || 0}" ${c.date === todayStr ? 'data-today="1"' : ''} data-tip="${esc(c.date)} · ${esc(tokens(c.tokens))} Token · ${num(c.requests)} 次" aria-label="${esc(c.date)}"></button>`).join('')}
-        </div>
-      </div>
-    </div>` : '<div class="empty">暂无热力数据</div>'}
-    <dl class="ku-act-stats">
-      <div><dt>活跃天数</dt><dd>${hm.active_days || 0}<small>/ ${hm.total_days || 91} 天</small></dd></div>
-      <div><dt>当前连续</dt><dd>${hm.streak_days || 0} 天<small>${hm.daily_avg_tokens ? `日均 ${tokens(hm.daily_avg_tokens)}` : ''}</small></dd></div>
-      <div><dt>最长连续</dt><dd>${hm.longest_streak || hm.streak_days || 0} 天</dd></div>
-      <div><dt>高峰星期</dt><dd>${esc(peakWdText)}${peakWd?.share ? `<small>${peakWd.share}%</small>` : ''}</dd></div>
-    </dl>
-  </section>`;
 }
 
-function kuRhythmHtml(d) {
-  const raw = d.hourly_rhythm || [];
-  const hours = Array.from({ length: 24 }, (_, h) => {
-    const found = raw.find(x => Number(x.hour) === h);
-    return { hour: h, tokens: Number(found?.tokens || 0), requests: Number(found?.requests || 0) };
-  });
-  const totalTok = hours.reduce((s, h) => s + h.tokens, 0);
-  const maxTok = Math.max(1, ...hours.map(h => h.tokens));
-  let peakHour = 0;
-  hours.forEach((h, i) => { if (h.tokens > hours[peakHour].tokens) peakHour = i; });
-  // Find busiest contiguous 4-hour band (wrapping allowed, render split if wrapped)
-  let bestStart = 0, bestSum = -1;
-  for (let start = 0; start < 24; start++) {
-    let sum = 0;
-    for (let k = 0; k < 4; k++) sum += hours[(start + k) % 24].tokens;
-    if (sum > bestSum) { bestSum = sum; bestStart = start; }
-  }
-  const bands = bestStart + 4 <= 24
-    ? [[bestStart, bestStart + 4]]
-    : [[bestStart, 24], [0, (bestStart + 4) - 24]];
-  const bandShare = totalTok > 0 ? Math.round((bestSum / totalTok) * 100) : 0;
-  const pad2 = n => String(n).padStart(2, '0');
-  return `<section class="ku-card ku-span-4 ku-tod" aria-label="24 小时节律">
-    <header class="ku-card-head">
-      <div class="ku-card-title"><h3>24 小时节律</h3></div>
-      <span class="ku-meta">${esc(winLabels[unifiedWindow] || '7 天')}</span>
-    </header>
-    ${totalTok > 0 ? `<div class="ku-tod-plot">
-      <div class="ku-tod-bars">
-        ${bands.map(([a, b]) => `<span class="ku-tod-band" data-left="${((a / 24) * 100).toFixed(2)}" data-width="${(((b - a) / 24) * 100).toFixed(2)}" aria-hidden="true"></span>`).join('')}
-        ${hours.map(h => {
-          const pctH = h.tokens > 0 ? Math.max(4, Math.round((h.tokens / maxTok) * 100)) : 0;
-          return `<span class="ku-tod-bar" data-peak="${h.hour === peakHour ? '1' : '0'}" data-tip="${pad2(h.hour)}:00–${pad2((h.hour + 1) % 24)}:00 · ${esc(tokens(h.tokens))} Token · ${num(h.requests)} 次"><i data-height="${pctH}"></i></span>`;
-        }).join('')}
+function usageTiming(d) {
+  const hm = Array.isArray(d.heatmap?.days) ? d.heatmap : null, busy = busiestStretch(d.hourly_rhythm);
+  const oclock = h => `${String(h).padStart(2, '0')}:00`;
+  const top = hm?.peak_weekday;
+  return `<section class="usage-part">
+    <div class="section-head"><h2>什么时候用</h2></div>
+    <div class="chart-split">
+      <div>
+        <p class="usage-says">${hm ? `近 13 周用了 <b>${num(hm.active_days)}</b> 天，已连续 <b>${num(hm.streak_days)}</b> 天` : '近 13 周'}</p>
+        ${hm ? `<p class="kpi-sub">最长连续 ${num(hm.longest_streak)} 天 · 活跃日均 ${tokens(hm.daily_avg_tokens)}${top ? ` · 周${'一二三四五六日'[top.weekday]}最多，占 ${pct(top.share)}%` : ''}</p>
+        <div class="chart-canvas chart-md" id="ec-heatmap" role="img" aria-label="近 13 周每日用量，颜色越深用得越多"></div>`
+        : '<div class="empty" role="status">热力数据暂不可用，未计算连续活跃天数。</div>'}
       </div>
-      <div class="ku-tod-axis" aria-hidden="true">
-        <span data-left="0">00</span>
-        <span data-left="25">06</span>
-        <span data-left="50">12</span>
-        <span data-left="75">18</span>
+      <div>
+        <p class="usage-says">${busy ? `一半以上用在 <b>${oclock(busy.hours[0])}–${oclock((busy.hours.at(-1) + 1) % 24)}</b>` : '一天里的分布'}</p>
+        ${busy ? `<p class="kpi-sub">${esc(winLabels[unifiedWindow] || '')}合计 · 这段占 ${pct(busy.share)}% · ${busy.peak} 点最忙</p>
+        <div class="chart-canvas chart-md" id="ec-rhythm" role="img" aria-label="24 小时用量分布"></div>`
+        : '<div class="empty">这段时间没有记录</div>'}
       </div>
     </div>
-    <footer class="ku-tod-foot">
-      <span>最忙时段 <b>${pad2(peakHour)}:00</b></span>
-      <span><i class="ku-tod-swatch" aria-hidden="true"></i>${pad2(bestStart)}:00–${pad2((bestStart + 4) % 24)}:00 占 <b>${bandShare}%</b></span>
-    </footer>` : '<div class="empty">暂无时段数据</div>'}
   </section>`;
 }
 
@@ -2159,7 +1956,7 @@ function usagePendingView(title) {
   return `<div class="page-head"><h1>${title}</h1><div class="head-tools"><div class="seg" role="group" aria-label="时间范围">
     ${['today', '1d', '7d', '30d', '90d', 'all'].map(w => `<button type="button" class="seg-btn ${unifiedWindow === w ? 'active' : ''}" data-uwin="${w}" aria-pressed="${unifiedWindow === w}">${winLabels[w]}</button>`).join('')}
     </div></div></div>
-    ${kuFilterChipsHtml()}
+    ${usageFilterLine()}
     ${readStatus(unifiedError, unifiedLoading, null, false, 'retry-insights')}
     <div class="empty" role="status">${unifiedError ? '未取得统计数据，可重试或切换时间范围' : '正在读取统计数据…'}</div>`;
 }
@@ -2177,12 +1974,7 @@ function consumersView() {
   if (lvl.cat) crumbs.push(`<span class="crumb-sep">/</span><button type="button" class="${lvl.level === 2 ? 'crumb-current' : 'crumb-btn'}" data-cdrill-cat="${esc(lvl.cat.id)}">${esc(lvl.cat.label)}</button>`);
   if (lvl.app) crumbs.push(`<span class="crumb-sep">/</span><span class="crumb-current">${esc(lvl.app.label)}</span>`);
 
-  const hierBody = cSubTab === 'activity'
-    ? `<div class="chart-split">
-        <div>${d.heatmap ? `<div class="kpi-sub">近 13 周活跃热力 · 连续 ${d.heatmap.streak_days || 0} 天 · 日均 ${tokens(d.heatmap.daily_avg_tokens)}</div><div class="chart-canvas chart-md" id="ec-heatmap" role="img" aria-label="近 13 周热力图"></div>` : '<div class="empty">热力数据暂不可用</div>'}</div>
-        <div><div class="kpi-sub">24 小时节律</div><div class="chart-canvas chart-md" id="ec-rhythm" role="img" aria-label="24 小时节律图"></div></div>
-      </div>`
-    : cMode === 'matrix' && lvl.level === 1 ? usageMatrix(d, 'agent')
+  const hierBody = cMode === 'matrix' && lvl.level === 1 ? usageMatrix(d, 'agent')
     : `<div class="chart-canvas chart-lg" id="ec-consumer-hier" role="img" aria-label="消耗层级交互图"></div>
        <div class="stage-hint">${lvl.level === 1 ? '一级大类视图：点击任意区块进入具体业务或工具。' : lvl.level === 2 ? '二级明细视图：点击「应用甲 / 应用乙 / 电商」等继续拆解内部用途；点击顶部面包屑返回。' : `${esc(lvl.app.label)} 内部用途拆解（三级最细粒度）。`}</div>`;
 
@@ -2204,7 +1996,7 @@ function consumersView() {
     </div>
   </div>
 
-  ${kuFilterChipsHtml()}
+  ${usageFilterLine()}
   ${readStatus(unifiedError, unifiedLoading, d.generated_at, true, 'retry-insights')}
   ${attributionNotice(d)}
   <div class="kpi-strip">
@@ -2225,15 +2017,17 @@ function consumersView() {
     </div>
   </div>
 
+  ${usageAverages(d)}
+
   <div class="${cMode === 'matrix' && lvl.level === 1 ? '' : 'drill-grid'}">
     <section class="stage">
       <div class="stage-bar">
         <div class="crumbs">${crumbs.join('')}</div>
         <div class="head-tools">
           <div class="seg" role="group" aria-label="图表视图">
-            <button type="button" class="seg-btn ${cSubTab !== 'activity' && selectedMode === 'matrix' ? 'active' : ''}" data-cmode="matrix" aria-pressed="${lvl.level === 1 && selectedMode === 'matrix'}" ${lvl.level > 1 ? 'disabled title="返回全部消耗查看对照表"' : ''}>对照表</button>
-            <button type="button" class="seg-btn ${cSubTab !== 'activity' && selectedMode === 'treemap' ? 'active' : ''}" data-cmode="treemap" aria-pressed="${selectedMode === 'treemap'}">矩形图</button>
-            <button type="button" class="seg-btn ${cSubTab !== 'activity' && selectedMode === 'sunburst' ? 'active' : ''}" data-cmode="sunburst" aria-pressed="${selectedMode === 'sunburst'}">旭日图</button>
+            <button type="button" class="seg-btn ${selectedMode === 'matrix' ? 'active' : ''}" data-cmode="matrix" aria-pressed="${lvl.level === 1 && selectedMode === 'matrix'}" ${lvl.level > 1 ? 'disabled title="返回全部消耗查看对照表"' : ''}>对照表</button>
+            <button type="button" class="seg-btn ${selectedMode === 'treemap' ? 'active' : ''}" data-cmode="treemap" aria-pressed="${selectedMode === 'treemap'}">矩形图</button>
+            <button type="button" class="seg-btn ${selectedMode === 'sunburst' ? 'active' : ''}" data-cmode="sunburst" aria-pressed="${selectedMode === 'sunburst'}">旭日图</button>
           </div>
         </div>
       </div>
@@ -2271,29 +2065,16 @@ function consumersView() {
     </div>
   </div>
 
-  <div class="section-head ku-section-gap">
-    <h2>多维统计与节律</h2>
-  </div>
-  ${kuFiguresHtml(d, false)}
-
-  <div class="ku-grid">
-    <section class="ku-card ku-span-8" aria-label="消耗趋势">
-      <header class="ku-card-head">
-        <div class="ku-card-title">
-          <h3>${d.bucket_mode === 'hour' ? '24 小时趋势' : '每日趋势'}</h3>
-          <span class="ku-meta">${(d.series || []).length} 个时段 · 虚线为均值</span>
-        </div>
-        ${chartMetric === 'tokens' ? `<div class="seg" role="tablist" aria-label="堆叠维度">
-          ${[['agent', '按工具'], ['provider', '按供给'], ['mix', '按构成']].map(([k, lb]) => `<button type="button" role="tab" aria-selected="${uTrendStack === k}" class="seg-btn ${uTrendStack === k ? 'active' : ''}" data-utrendstack="${k}">${lb}</button>`).join('')}
-        </div>` : ''}
-      </header>
-      <div class="ku-trend-canvas" id="ec-main-trend" role="img" aria-label="消耗趋势图"></div>
-    </section>
-
-    ${kuBreakdownHtml(d, false)}
-    ${kuHeatmapHtml(d)}
-    ${kuRhythmHtml(d)}
-  </div>`;
+  <section class="usage-part">
+    <div class="section-head"><h2>${d.bucket_mode === 'hour' ? '每小时用量' : '每天用量'}</h2>
+      ${chartMetric === 'tokens' ? `<div class="seg" role="group" aria-label="颜色区分">
+        ${[['agent', '按工具'], ['provider', '按供给'], ['mix', '按类型']].map(([k, lb]) => `<button type="button" aria-pressed="${uTrendStack === k}" class="seg-btn ${uTrendStack === k ? 'active' : ''}" data-utrendstack="${k}">${lb}</button>`).join('')}
+      </div>` : ''}
+    </div>
+    <div class="chart-canvas usage-trend" id="ec-main-trend" role="img" aria-label="用量趋势，虚线为平均值"></div>
+  </section>
+  ${usageSplit(d)}
+  ${usageTiming(d)}`;
 }
 
 // --- 用量对照表：行是主角，列是另一侧，底色深浅表示多少 ---
@@ -2394,7 +2175,7 @@ function providersView() {
     </div>
   </div>
 
-  ${kuFilterChipsHtml()}
+  ${usageFilterLine()}
   ${readStatus(unifiedError, unifiedLoading, d.generated_at, true, 'retry-insights')}
   ${attributionNotice(d)}
   <div class="kpi-strip">
@@ -2414,6 +2195,8 @@ function providersView() {
       <div class="kpi-sub">${tokRate(x.tok_per_sec)}${x.ttft_avg_ms != null ? ` · 平均首字 ${ms(x.ttft_avg_ms)}` : ''}</div>
     </div>
   </div>
+
+  ${usageAverages(d)}
 
   <div class="${pMode === 'treemap' || pMode === 'sunburst' || (pMode === 'matrix' && isLevel2) ? 'drill-grid' : ''}">
     <section class="stage">
@@ -2467,12 +2250,7 @@ function providersView() {
         }).join('') : '<div class="empty">暂无记录</div>'}
       </div>
     </div>
-  </div>
-
-  <div class="section-head ku-section-gap">
-    <h2>供给指标汇总</h2>
-  </div>
-  ${kuFiguresHtml(d, true)}`;
+  </div>`;
 }
 
 function mountCharts() {
@@ -2481,7 +2259,7 @@ function mountCharts() {
   if (view === 'usage-consumers') {
     if ($('#ec-main-trend')) C.renderTrend('ec-main-trend', unifiedData, chartMetric, uTrendStack);
     if ($('#ec-heatmap')) C.renderHeatmap('ec-heatmap', unifiedData);
-    if ($('#ec-rhythm')) C.renderRhythm('ec-rhythm', unifiedData);
+    if ($('#ec-rhythm')) C.renderRhythm('ec-rhythm', unifiedData, busiestStretch(unifiedData.hourly_rhythm)?.hours);
     if ($('#ec-consumer-hier')) {
       const lvl = getConsumerLevelData(unifiedData);
       C.renderHierarchy('ec-consumer-hier', {
@@ -2911,10 +2689,7 @@ function systemView() {
 // --- Main Render & Navigation ---
 function paintDynamicBars() {
   $$('[data-width]').forEach(el => { el.style.width = Math.max(0, Math.min(100, Number(el.dataset.width) || 0)) + '%'; });
-  $$('[data-height]').forEach(el => { el.style.height = Math.max(0, Math.min(100, Number(el.dataset.height) || 0)) + '%'; });
-  $$('[data-left]').forEach(el => { el.style.left = Math.max(0, Math.min(100, Number(el.dataset.left) || 0)) + '%'; });
   $$('[data-tint]').forEach(el => { el.style.setProperty('--p', Number(el.dataset.tint) || 0); });
-  $$('[data-bg]').forEach(el => { if (el.dataset.bg) el.style.backgroundColor = el.dataset.bg; });
 }
 
 const routeAliases = {
@@ -2964,7 +2739,7 @@ function restoreControl(el) {
       x.dataset.field === el.dataset.field && x.dataset.identity === el.dataset.identity);
   }
   if (el.name === 'routing-strategy') replacement = [...$$('[name="routing-strategy"]')].find(x => x.value === el.value);
-  for (const key of ['account', 'channelId', 'editSlot', 'slotQuickModel', 'acctab', 'accfilter']) {
+  for (const key of ['account', 'channelId', 'editSlot', 'slotQuickModel', 'acctab', 'accfilter', 'splitBy', 'narrowTo']) {
     if (el.dataset?.[key]) {
       replacement = [...$$('#view button, #view select')].find(x => x.dataset[key] === el.dataset[key]);
       break;
@@ -4157,7 +3932,7 @@ document.addEventListener('click', async e => {
       streamPreviousSlices.push({before:streamBefore,page:streamPage}); streamBefore = before; streamPage = 0; await loadStream(); return;
     }
     if (target.id === 'stream-prev' || target.id === 'stream-next') { streamPage += target.id === 'stream-next' ? 1 : -1; await loadStream(); return; }
-    if (target.dataset.jumpConsumer) { cDrill = { catId: target.dataset.jumpConsumer, appId: '' }; cSubTab = 'hierarchy'; go('usage-consumers'); return; }
+    if (target.dataset.jumpConsumer) { cDrill = { catId: target.dataset.jumpConsumer, appId: '' }; go('usage-consumers'); return; }
     if (target.dataset.jumpProvider) { view = 'usage-providers'; location.hash = 'usage-providers'; enterProviderDrill(target.dataset.jumpProvider, target.dataset.jumpPlabel); return; }
     if (target.dataset.cdrillCat !== undefined) { cDrill = { catId: target.dataset.cdrillCat, appId: '' }; usageSearch = ''; render(); return; }
     if (target.dataset.cdrillApp) { cDrill.appId = target.dataset.cdrillApp; usageSearch = ''; render(); return; }
@@ -4166,35 +3941,23 @@ document.addEventListener('click', async e => {
     if (target.dataset.cmode) {
       const m = target.dataset.cmode;
       if (m === 'matrix' && getConsumerLevelData(unifiedData || {}).level > 1) return;
-      if (m === 'trend' || m === 'activity') cSubTab = m;
-      else { cSubTab = 'hierarchy'; cMode = m; }
+      cMode = m;
       render(); return;
     }
     if (target.dataset.pmode) { if (target.dataset.pmode === 'matrix' && pDrill.provId) return; pMode = target.dataset.pmode; render(); return; }
     if (target.dataset.ptab) { pDrill.tab = target.dataset.ptab; render(); return; }
     if (target.dataset.cmetric) { chartMetric = target.dataset.cmetric; render(); return; }
     if (target.dataset.utrendstack) { uTrendStack = target.dataset.utrendstack; render(); return; }
-    if (target.dataset.kubd) { uBdTab = target.dataset.kubd; uBdExpanded = false; render(); return; }
-    if (target.id === 'ku-bd-toggle') { uBdExpanded = !uBdExpanded; render(); return; }
-    if (target.dataset.kuDrill) {
-      const k = target.dataset.kuDrill, v = target.dataset.kuVal || '';
-      if (k === 'device') {
-        const nextScope = 'device:' + v;
-        unifiedScope = unifiedScope === nextScope ? 'all' : nextScope;
-      } else if (k === 'provider') {
-        if (unifiedProvider === v) { pDrill = { provId: '', provLabel: '', tab: 'accounts' }; unifiedProvider = ''; }
-        else { enterProviderDrill(v, v); return; }
-      } else if (k === 'model' || k === 'project' || k === 'agent') {
-        uFilters[k] = uFilters[k] === v ? '' : v;
-      }
+    if (target.dataset.splitBy) { splitBy = target.dataset.splitBy; splitAll = false; render(); return; }
+    if (target.id === 'split-all') { splitAll = !splitAll; render(); return; }
+    if (target.dataset.narrow) {
+      const { narrow, narrowTo } = target.dataset, off = activeUsageFilter(narrow) === narrowTo;
+      setUsageFilter(narrow, off ? '' : narrowTo);
       unifiedData = null; render(); await ensureUnifiedUsage(true); return;
     }
-    if (target.dataset.kuClear) {
-      const k = target.dataset.kuClear;
-      if (k === 'all') { uFilters = { model: '', project: '', agent: '' }; unifiedProvider = ''; unifiedScope = 'all'; pDrill = { provId: '', provLabel: '', tab: 'accounts' }; }
-      else if (k === 'device') { unifiedScope = 'all'; }
-      else if (k === 'provider') { unifiedProvider = ''; pDrill = { provId: '', provLabel: '', tab: 'accounts' }; }
-      else if (k in uFilters) { uFilters[k] = ''; }
+    if (target.dataset.unfilter) {
+      const kinds = target.dataset.unfilter === 'all' ? ['device', 'provider', ...Object.keys(uFilters)] : [target.dataset.unfilter];
+      for (const kind of kinds) setUsageFilter(kind, '');
       unifiedData = null; render(); await ensureUnifiedUsage(true); return;
     }
     if (target.dataset.uwin) { unifiedWindow = target.dataset.uwin; unifiedData = null; render(); await ensureUnifiedUsage(true); return; }
