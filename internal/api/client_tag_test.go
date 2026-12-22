@@ -18,7 +18,7 @@ func TestWrapClientTagHandlerPathRewriteAndChineseTag(t *testing.T) {
 	})
 	h := wrapClientTagHandler(inner)
 
-	req := httptest.NewRequest(http.MethodPost, "/app/%E8%99%B9%E5%A4%8F:%E4%B8%BB%E8%84%91/v1/chat/completions", nil)
+	req := httptest.NewRequest(http.MethodPost, "/app/%E5%8A%A9%E6%89%8B:%E4%B8%BB%E8%84%91/v1/chat/completions", nil)
 	req.Header.Set("User-Agent", "python-httpx/0.28.1")
 	req.Header.Set(logging.InternalClientTagHeader, "spoofed")
 	rec := httptest.NewRecorder()
