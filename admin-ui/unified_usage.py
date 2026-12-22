@@ -580,6 +580,47 @@ def _make_event_key(device_id: str, ev: dict, ts_ms: int, agent: str, model: str
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def _merge_source_twin(db, row: dict) -> bool:
+    """Fold one Magpie event reported by both of its readers into a single row.
+
+    The HTTP reader keeps milliseconds but no request id; the CLI reader truncates to whole
+    seconds and carries the id. Exactly one side being on a whole second identifies the pair.
+    """
+    if row["origin"] not in ("magpie_session", "magpie_gateway") or row["total_tokens"] <= 0:
+        return False
+    ts = row["timestamp_ms"]
+    second = ts // 1000 * 1000
+    span = (second + 1, second + 999) if ts == second else (second, second)
+    twin = db.execute(
+        """SELECT event_key FROM external_usage_events
+           WHERE timestamp_ms BETWEEN :lo AND :hi AND event_key <> :k AND dedup_reason <> 'source_twin'
+             AND device_id = :d AND agent = :a AND origin = :o AND model = :m
+             AND COALESCE(session_id, '') = :s AND input_tokens = :i AND output_tokens = :out
+             AND cache_read_tokens = :cr AND cache_write_tokens = :cw
+             AND (COALESCE(request_id, '') = '' OR :r = '' OR request_id = :r)
+           LIMIT 1""",
+        {
+            "lo": span[0], "hi": span[1], "k": row["event_key"], "d": row["device_id"],
+            "a": row["agent"], "o": row["origin"], "m": row["model"], "s": row["session_id"],
+            "i": row["input_tokens"], "out": row["output_tokens"], "cr": row["cache_read_tokens"],
+            "cw": row["cache_write_tokens"], "r": row["request_id"],
+        },
+    ).fetchone()
+    if not twin:
+        return False
+    db.execute(
+        """UPDATE external_usage_events SET
+             request_id = COALESCE(NULLIF(request_id, ''), :r),
+             account = COALESCE(NULLIF(account, ''), :acct),
+             duration_ms = COALESCE(duration_ms, :dur),
+             ttft_ms = COALESCE(ttft_ms, :ttft)
+           WHERE event_key = :k""",
+        {"r": row["request_id"], "acct": row["account"], "dur": row["duration_ms"],
+         "ttft": row["ttft_ms"], "k": twin["event_key"]},
+    )
+    return True
+
+
 def _load_hg_dedup_index(min_ts: int, max_ts: int) -> dict[tuple[str, int], list[tuple[int, int, int, int, int]]]:
     """Index HG usage_events within [min_ts-65s, max_ts+65s] by (canonical_model, output_tokens)."""
     index: dict[tuple[str, int], list[tuple[int, int, int, int, int]]] = {}
@@ -784,6 +825,8 @@ def ingest_batch(payload: dict) -> dict:
     deduped = 0
     with connect(readonly=False) as db:
         for row in cleaned:
+            if _merge_source_twin(db, row):
+                continue
             if row["origin"] == "app_breakdown":
                 row["dedup_reason"] = "app_breakdown"
             else:
@@ -870,8 +913,10 @@ def ingest_batch(payload: dict) -> dict:
                             THEN excluded.ttft_ms
                             ELSE COALESCE(external_usage_events.ttft_ms, excluded.ttft_ms)
                         END,
+                        account=COALESCE(NULLIF(external_usage_events.account, ''), excluded.account),
                         ingested_at_ms=excluded.ingested_at_ms
-                    WHERE (excluded.origin = 'custom_local' AND excluded.total_tokens > external_usage_events.total_tokens)
+                    WHERE (COALESCE(external_usage_events.account, '') = '' AND COALESCE(excluded.account, '') <> '')
+                       OR (excluded.origin = 'custom_local' AND excluded.total_tokens > external_usage_events.total_tokens)
                        OR (external_usage_events.duration_ms IS NULL AND excluded.duration_ms IS NOT NULL)
                        OR (excluded.ttft_ms IS NOT NULL AND excluded.duration_ms IS NOT NULL
                            AND external_usage_events.duration_ms IS NOT NULL
@@ -2115,7 +2160,7 @@ def unified_summary(window: str = "7d", scope: str = "all", provider: str = "",
         "comparison": comparison,
         "heatmap": heatmap,
         "hourly_rhythm": rhythm,
-        "flows": flows_list[:24],
+        "flows": flows_list[:200],
         "series": series_list,
         "devices": finalize_group(devices_map),
         "agents": finalize_group(agents_map),

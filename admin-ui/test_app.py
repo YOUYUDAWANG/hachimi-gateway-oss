@@ -873,7 +873,7 @@ class FrontendWorkspaceTests(unittest.TestCase):
         # Consumers 3-level drill-down (Level 1 macro -> Level 2 biz apps -> Level 3 purposes)
         self.assertIn('总消耗 Token', views['usage-consumers'])
         self.assertIn('净入', views['usage-consumers'])
-        self.assertIn('id="ec-consumer-hier"', views['usage-consumers'])
+        self.assertIn('class="mx"', views['usage-consumers'])
         self.assertIn('data-cmode="sunburst"', views['usage-consumers'])
         self.assertIn('自有业务系统', views['usage-consumers'])
         self.assertIn('ku-figs', views['usage-consumers'])
@@ -884,7 +884,7 @@ class FrontendWorkspaceTests(unittest.TestCase):
         self.assertIn('曲绘文案与构图', views['consumersL3'])
         # Providers 2-level drill-down + Sankey toggle
         self.assertIn('总供给 Token', views['usage-providers'])
-        self.assertIn('id="ec-provider-hier"', views['usage-providers'])
+        self.assertIn('class="mx"', views['usage-providers'])
         self.assertIn('data-pmode="sankey"', views['usage-providers'])
         self.assertIn('ChatGPT', views['usage-providers'])
         self.assertIn('直连 + 反代', views['usage-providers'])

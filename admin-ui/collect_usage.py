@@ -13,6 +13,7 @@ import time
 import backend
 import insights
 import sanitize
+import storage
 
 ROOT = backend.DATA
 DB = ROOT / 'usage.sqlite'
@@ -275,6 +276,7 @@ def run():
     lock = (ROOT / 'collector.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     SPOOL.mkdir(mode=0o700, exist_ok=True)
+    storage.init()
     accounts = {}
     last_accounts = 0
     inserted = 0

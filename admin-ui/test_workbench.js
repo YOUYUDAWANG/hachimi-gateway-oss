@@ -175,3 +175,33 @@ test('workbench orders future resets and cooldowns without predicting recovery o
   assert.match(html, /每周 · 剩 0%[\s\S]*m · 最早可重试/);
   assert.doesNotMatch(html, /每日 · 剩 5%|整号冷却|已恢复/);
 });
+
+test('first screen prices each window in USD and says so when it cannot yet', () => {
+  const { run } = setup();
+  run(`state.accounts = [{ id: 'c', provider: 'claude', enabled: true, label: 'main' },
+      { id: 'x', provider: 'codex', enabled: true, label: 'new' }, { id: 'off', provider: 'codex', enabled: false }];
+    state.quotas = [
+      { account_id: 'c', window: 'five_hour', remaining: 80, reset_at: Date.now() + 3600000 },
+      { account_id: 'c', window: 'weekly', remaining: 50 },
+      { account_id: 'c', window: 'weekly', scope: 'opus', remaining: 1 },
+      { account_id: 'x', window: 'weekly', remaining: 98 }];
+    state.quota_capacity = { accounts: { c: { windows: {
+      five_hour: { full_usd: 55, cycles: [{ full_usd: 50 }, { full_usd: 60 }] },
+      weekly: { full_usd: 400, cycles: [{ full_usd: 400 }] } } } } };`);
+  const html = run('quotaValueSection()');
+  for (const text of ['7 天额度还剩 <b>$200</b>', '$44<', '满额 $55<', '近 2 个周期 $50–$60', '再用一些就能折算美金']) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.equal(html.match(/class="qv-row"/g).length, 2);
+  assert.equal(run('state.quotas = []; state.quota_capacity = null; quotaValueSection()'), '');
+});
+
+test('usage matrix folds the tail on both axes and transposes', () => {
+  const { run } = setup();
+  run(`chartMetric = 'tokens'; globalThis.flows = Array.from({ length: 12 }, (_, i) => ({
+    agent_id: 'a' + i, agent_label: 'Agent' + i, provider_id: 'p' + i % 8, provider_label: 'Prov' + i % 8, tokens: 1000 - i * 10 }));`);
+  const agents = run(`usageMatrix({ flows }, 'agent')`), providers = run(`usageMatrix({ flows }, 'provider')`);
+  assert.ok(agents.includes('其他 5 个') && agents.includes('其他 3 个'));
+  assert.ok(providers.includes('其他 7 个') && providers.includes('data-pdrill-id="p0"'));
+  assert.doesNotMatch(agents + providers, /style=/);
+});

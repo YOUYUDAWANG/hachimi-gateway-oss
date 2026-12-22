@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -103,6 +104,88 @@ class QuotaCapacityTests(unittest.TestCase):
         self.assertAlmostEqual(ps['five_hour_full_usd'], 18.0, places=2)
         self.assertAlmostEqual(ps['weekly_full_usd'], 90.0, places=2)
         self.assertAlmostEqual(ps['weekly_remaining_usd'], 72.0, places=2)
+
+    def test_claude_capacity_from_polled_quota_and_direct_sessions(self):
+        now = 1_800_000_000_000
+        account = dict(id='c1', provider='claude', email='me@example.org', name='c.json')
+        self.con.execute("INSERT INTO model_prices(model, prompt_per_1m, completion_per_1m, cache_read_per_1m) "
+                         "VALUES ('claude-test', 5, 25, 0.5)")
+        self.con.commit()
+        obs = sqlite3.connect(self.db_path.with_name('observations.sqlite'))
+        obs.execute('CREATE TABLE observations (id TEXT, account_id TEXT, at INTEGER, data TEXT)')
+        for window in ('five_hour', 'weekly'):
+            for at, remaining, scope in ((now - 9000, 100, ''), (now - 1000, 80, ''), (now - 500, 5, 'opus')):
+                obs.execute('INSERT INTO observations VALUES (?,?,?,?)', (window, 'c1', at, json.dumps(
+                    dict(window=window, remaining=remaining, reset_at=now + 900000, scope=scope))))
+        obs.commit()
+        obs.close()
+        led = sqlite3.connect(self.db_path.with_name('unified_usage.sqlite'))
+        led.execute("""CREATE TABLE external_usage_events(account, timestamp_ms, served_model, model,
+                    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
+                    request_id, session_id, dedup_reason, failed, origin, provider, agent)""")
+        for req, email, agent, reason in (
+            ('r1', 'me@example.org', 'Claude Code', ''), ('r2', 'ME@example.org', 'Claude Desktop', ''),
+            ('r3', 'me@example.org', 'Claude Desktop', 'source_twin'), ('r4', '', 'Claude Code', ''),
+            ('r5', 'other@example.org', 'Claude Code', ''), ('r6', 'me@example.org', 'Codex', ''),
+        ):
+            led.execute("""INSERT INTO external_usage_events VALUES (?,?,'','claude-test',1000000,0,0,0,1000000,
+                        ?,'s',?,0,'magpie_session','local',?)""", (email, now - 5000, req, reason, agent))
+        led.commit()
+        led.close()
+        report = quota_capacity.build_quota_capacity(
+            [account], quotas=[dict(account_id='c1', window='five_hour', remaining=80)],
+            usage_db_path=self.db_path, now_ms=now)
+        windows = report['accounts']['c1']['windows']
+        # r1 + r2 = $10 spent for a 20% drop.
+        self.assertEqual(windows['five_hour']['full_usd'], 50)
+        self.assertEqual(windows['five_hour']['remaining_usd'], 40)
+        self.assertEqual(windows['weekly']['full_usd'], 50)
+        self.assertEqual(report['pool_summary']['claude']['five_hour_full_usd'], 50)
+
+    def test_direct_subscription_windows_and_seat_isolation(self):
+        now = 1_800_000_000_000
+        account = dict(id='a1', provider='codex', email='A@example.org', name='a.json')
+        for window in ('weekly', 'five_hour'):
+            for n, remaining in enumerate((100, 50)):
+                self.con.execute("INSERT INTO hge_header_observations VALUES (?,?,?,'main',?,?,?,'pro')",
+                                 (str(n), 'a1', window, remaining, now + 900000, now - 10000 + n * 9000))
+        self.con.execute("""INSERT INTO usage_events(timestamp_ms, model, auth_file_snapshot, input_tokens,
+                          output_tokens, total_tokens) VALUES (?, 'gpt-6.3-astra','a.json',1000000,0,1000000)""",
+                         (now - 5000,))
+        self.con.commit()
+        path = self.db_path.with_name('unified_usage.sqlite')
+        db = sqlite3.connect(path)
+        db.execute("""CREATE TABLE external_usage_events(account, timestamp_ms, served_model, model,
+                   input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
+                   request_id, session_id, dedup_reason, failed, origin, provider, agent)""")
+        def add(req, offset=-1000, inp=2000000, reason='', failed=0, provider='chatgpt', email='a@example.org'):
+            db.execute("""INSERT INTO external_usage_events VALUES (?,?,'','gpt-6.3-astra',?,0,0,0,?,
+                        ?,'s',?,?,'magpie_session',?,'Codex (agent)')""",
+                       (email, now + offset, inp, inp, req, reason, failed, provider))
+        add('ok')
+        add('ok')
+        add('start', -10000)
+        add('late', -999)
+        add('duplicate', -5000, 1000000)
+        add('gateway', reason='hg_window_match')
+        add('failed', failed=1)
+        add('api', provider='openai')
+        add('other', email='b@example.org')
+        db.commit()
+        db.close()
+
+        def windows(*extra):
+            report = quota_capacity.build_quota_capacity([account, *extra], usage_db_path=self.db_path, now_ms=now)
+            return report['accounts']['a1']['windows']
+
+        for win in windows(dict(account, id='c', provider='claude')).values():
+            self.assertEqual(win['full_usd'], 12)
+            self.assertEqual(win['cycles'][0]['direct_events'], 1)
+            self.assertEqual(win['cycles'][0]['direct_usd'], 4)
+            self.assertEqual(win['full_tokens'], 6000000)
+        self.assertEqual(windows(dict(account, id='team', name='b.json'))['weekly']['full_usd'], 4)
+        path.write_bytes(b'bad database')
+        self.assertEqual(windows()['weekly']['full_usd'], 4)
 
     def test_recent_cycles_override_stale_pricing_regime(self):
         now = 1_800_000_000_000

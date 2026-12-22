@@ -28,7 +28,7 @@ PROBE_LOCK = threading.Lock()
 PROBE_CACHE: dict[str, dict] = {}
 SLOT_ID_RE = re.compile(r'^slot/[a-z0-9][a-z0-9._-]{1,48}$')
 ALLOWED_KINDS = ('chat', 'vision', 'image', 'task')
-SYSTEM_ORDER = ('应用甲', '应用乙', '电商系统', 'MoviePilot', 'OCI Hermes', '应用丙')
+SYSTEM_ORDER: tuple[str, ...] = ()
 
 _CHANNEL_400_TOKENS = (
     'model_not_found',
@@ -42,61 +42,8 @@ _CHANNEL_400_TOKENS = (
     'rate_limit',
 )
 
-DEFAULT_SLOTS: dict[str, dict] = {
-    'slot/demoapp-chat': {
-        'id': 'slot/demoapp-chat', 'system': '应用甲', 'label': '主对话（含助手）',
-        'kind': 'chat', 'model': 'claude-sonnet-5-5', 'fallbacks': ['grok-4.7', 'gpt-6.2-sol'], 'enabled': True,
-    },
-    'slot/demoapp-deep': {
-        'id': 'slot/demoapp-deep', 'system': '应用甲', 'label': '深想与思考层（Hindsight）',
-        'kind': 'chat', 'model': 'grok-4.7', 'fallbacks': ['claude-sonnet-5-5', 'gpt-6.2-sol'], 'enabled': True,
-    },
-    'slot/demoapp-fast': {
-        'id': 'slot/demoapp-fast', 'system': '应用甲', 'label': '轻量快任务（邮件/清洗/标题）',
-        'kind': 'task', 'model': 'grok-4.7', 'fallbacks': ['claude-haiku-5-5', 'gcp-gemini-3.8-flash'], 'enabled': True,
-    },
-    'slot/demoapp-image': {
-        'id': 'slot/demoapp-image', 'system': '应用甲', 'label': '生图（曲绘/壁纸/画室）',
-        'kind': 'image', 'model': 'gpt-image-2.6', 'fallbacks': ['grok-imagine-image-2.0'], 'enabled': True,
-    },
-    'slot/alice-chat': {
-        'id': 'slot/alice-chat', 'system': '应用乙', 'label': 'QQ 主对话',
-        'kind': 'vision', 'model': 'gcp-gemini-3.8-flash', 'fallbacks': ['grok-4.7', 'gpt-6.1-terra'], 'enabled': True,
-    },
-    'slot/alice-vision': {
-        'id': 'slot/alice-vision', 'system': '应用乙', 'label': '看图识别',
-        'kind': 'vision', 'model': 'gpt-6.1-terra', 'fallbacks': ['gcp-gemini-3.8-flash', 'grok-4.7'], 'enabled': True,
-    },
-    'slot/mercari-main': {
-        'id': 'slot/mercari-main', 'system': '电商系统', 'label': '回复起草 / 调价 / 实拍',
-        'kind': 'vision', 'model': 'gpt-6.2-sol', 'fallbacks': ['claude-sonnet-5-5', 'gpt-6-luna'], 'enabled': True,
-    },
-    'slot/mercari-vision': {
-        'id': 'slot/mercari-vision', 'system': '电商系统', 'label': '快拍识图（高精度视觉）',
-        'kind': 'vision', 'model': 'studio/gemini-4-carbon',
-        'fallbacks': ['studio/gemini-3.8-flash', 'gpt-6.3-astra', 'claude-sonnet-5-5'], 'enabled': True,
-    },
-    'slot/mercari-translate': {
-        'id': 'slot/mercari-translate', 'system': '电商系统', 'label': '日语翻译',
-        'kind': 'chat', 'model': 'gpt-6-luna', 'fallbacks': ['claude-sonnet-5-5', 'gpt-6.2-sol'], 'enabled': True,
-    },
-    'slot/mercari-dsh': {
-        'id': 'slot/mercari-dsh', 'system': '电商系统', 'label': '执行器（DSH / Yahoo 上架）',
-        'kind': 'chat', 'model': 'claude-sonnet-5-5', 'fallbacks': ['gpt-6.2-sol', 'grok-4.7'], 'enabled': True,
-    },
-    'slot/moviepilot': {
-        'id': 'slot/moviepilot', 'system': 'MoviePilot', 'label': '剧集与片名识别',
-        'kind': 'task', 'model': 'grok-4.6', 'fallbacks': ['grok-4.7', 'gcp-gemini-3.8-flash'], 'enabled': True,
-    },
-    'slot/mano-chat': {
-        'id': 'slot/mano-chat', 'system': 'OCI Hermes', 'label': 'Mano 对话与巡检',
-        'kind': 'chat', 'model': 'grok-4.6', 'fallbacks': ['grok-4.7', 'gpt-6.2-sol'], 'enabled': True,
-    },
-    'slot/demoapp3-distill': {
-        'id': 'slot/demoapp3-distill', 'system': '应用丙', 'label': '蒸馏模型（OpenAI 通道）',
-        'kind': 'task', 'model': 'gpt-6.1-sol', 'fallbacks': ['grok-4.7', 'gpt-6.2-sol'], 'enabled': True,
-    },
-}
+# A fresh install starts empty: slots describe the operator's own applications.
+DEFAULT_SLOTS: dict[str, dict] = {}
 
 
 def _now_ms() -> int:

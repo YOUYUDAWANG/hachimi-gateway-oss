@@ -35,6 +35,8 @@ import slim_db
 import slots
 import subprocess
 import host_telemetry
+import local_usage
+import storage
 import unified_usage
 
 ROOT = Path(__file__).resolve().parent
@@ -1155,6 +1157,9 @@ class Server(ThreadingHTTPServer):
 if __name__ == '__main__':
     os.umask(0o077)
     backend.init_store()
+    storage.init()
+    if local_usage.INTERVAL > 0:
+        threading.Thread(target=local_usage.Collector().loop, name='local-usage', daemon=True).start()
     threading.Thread(target=warm_dashboard, name='dashboard-warm', daemon=True).start()
     threading.Thread(target=warm_usage, name='usage-warm', daemon=True).start()
     if QUOTA_INTERVAL > 0:

@@ -8,9 +8,9 @@ let chartMetric = 'tokens';
 let uFilters = { model: '', project: '', agent: '' };
 let uBdTab = 'model', uTrendStack = 'agent', uBdExpanded = false;
 // Consumer 3-level drill-down: { catId: '' | 'coding' | 'biz' | 'external' | 'shared', appId: '' }
-let cDrill = { catId: '', appId: '' }, cMode = 'treemap', cSubTab = 'hierarchy';
+let cDrill = { catId: '', appId: '' }, cMode = 'matrix', cSubTab = 'hierarchy';
 // Provider 2-level drill-down: { provId: '', provLabel: '', tab: 'accounts' | 'models' }
-let pDrill = { provId: '', provLabel: '', tab: 'accounts' }, pMode = 'treemap';
+let pDrill = { provId: '', provLabel: '', tab: 'accounts' }, pMode = 'matrix';
 // Accounts & System subtabs
 let issuesOnly = false;
 const needsAttention = a => a.enabled && (needsSignIn(a) || unavailable(a) || hasCooldown(a));
@@ -45,7 +45,12 @@ const AG_POOLS = ['five_hour', 'weekly'];
 const AG_POOL_NAME = '谷歌共用池';
 
 const provider = p => providers[p]?.[0] || channelProviderNames[p] || p || '未知';
-const icon = p => `<span class="p-icon">${esc(providers[p]?.[1] || String(p || '?')[0]?.toUpperCase())}</span>`;
+// Brand marks: Lobe Icons (MIT).
+const logoPaths = {
+  claude: 'M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z',
+  codex: 'M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z',
+};
+const icon = p => logoPaths[p] ? `<span class="p-icon p-logo"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="${logoPaths[p]}"></path></svg></span>` : `<span class="p-icon">${esc(providers[p]?.[1] || String(p || '?')[0]?.toUpperCase())}</span>`;
 const wname = w => windows[w] || w;
 const pct = n => Number.isFinite(n) ? (n < 10 && !Number.isInteger(n) ? n.toFixed(1) : String(Math.round(n))) : '—';
 const num = n => Number(n || 0).toLocaleString('zh-CN');
@@ -198,6 +203,60 @@ function renderMeterCapacityLine(accountId, win) {
   const tip = `基于近 ${cap.sample_cycles} 个周期（累计变化 ${cap.sample_delta_pct}%）实耗反推 · 满额 ≈ ${formatCapUsd(cap.full_usd)}${tokStr ? ' / ' + tokStr : ''}（${capConfidenceLabel(cap.confidence)}）`;
   return `<small class="cap-est mono" title="${esc(tip)}">满额 ≈ ${esc(formatCapUsd(cap.full_usd))}${esc(remPart)}</small>`;
 }
+// --- 额度折合 API 美金（首页第一屏）---
+const VALUE_WINDOWS = [['five_hour', '5 小时额度'], ['weekly', '7 天额度']];
+// An estimate this rough reads better without cents.
+const aboutUsd = n => n >= 10 ? '$' + Math.round(n).toLocaleString('en-US') : '$' + n.toFixed(1);
+function quotaValueRows() {
+  return (state?.accounts || []).filter(a => a.enabled && a.kind !== 'api_key').map(a => {
+    const cells = VALUE_WINDOWS.map(([win]) => {
+      const q = (state.quotas || []).filter(x => x.account_id === a.id && !x.scope && !x.placeholder &&
+        (x.window === win || (win === 'weekly' && x.window === 'seven_day'))).sort(byOrder)[0] || null;
+      return { win, q, cap: quotaCapacityWindow(a.id, win) };
+    });
+    return { a, cells };
+  }).filter(r => r.cells.some(c => c.cap || Number.isFinite(c.q?.remaining)))
+    .sort((x, y) => (y.cells[1].cap?.full_usd || 0) - (x.cells[1].cap?.full_usd || 0));
+}
+function quotaValueCell({ win, q, cap }, label) {
+  const left = Number.isFinite(q?.remaining) ? Math.max(0, Math.min(100, q.remaining)) : cap?.remaining_pct;
+  const full = Number(cap?.full_usd);
+  const reset = q?.reset_at > Date.now() ? relative(q.reset_at) : '';
+  if (!Number.isFinite(left) && !(full > 0)) return `<div class="qv-cell"><h3>${label}</h3><span class="muted">没有这个窗口</span></div>`;
+  const tone = left <= 15 ? 'err' : '';
+  const past = (cap?.cycles || []).map(c => Number(c.full_usd)).filter(Number.isFinite);
+  const range = past.length > 1 && Math.round(Math.min(...past)) !== Math.round(Math.max(...past))
+    ? `近 ${past.length} 个周期 ${aboutUsd(Math.min(...past))}–${aboutUsd(Math.max(...past))}` : '';
+  const priced = full > 0;
+  return `<div class="qv-cell">
+    <h3>${label}</h3>
+    <div class="qv-num">${priced ? aboutUsd(full * (Number.isFinite(left) ? left / 100 : 1)) : `${pct(left)}%`}<small>${priced ? `满额 ${aboutUsd(full)}` : '剩余'}</small></div>
+    <div class="meter-bar"><span class="meter-fill ${tone}" data-width="${Number.isFinite(left) ? left : 0}"></span></div>
+    <div class="qv-sub">${esc([priced && Number.isFinite(left) ? `剩 ${pct(left)}%` : '', reset, range, priced ? '' : '再用一些就能折算美金'].filter(Boolean).join(' · '))}</div>
+  </div>`;
+}
+function quotaValueSection() {
+  const rows = quotaValueRows();
+  if (!rows.length) return (state?.accounts || []).length ? '' : `<section class="qv">
+    <h2 class="qv-lead">先登录一个账号</h2>
+    <p class="qv-note">登录后就能看到 5 小时和 7 天额度折合多少美金，不用把请求改走网关。本机 Claude Code 和 Codex 的用量会自动统计。</p>
+  </section>`;
+  let total = 0, priced = 0;
+  for (const r of rows) {
+    const { q, cap } = r.cells[1];
+    const left = Number.isFinite(q?.remaining) ? q.remaining : cap?.remaining_pct;
+    if (cap?.full_usd > 0 && Number.isFinite(left)) { total += cap.full_usd * left / 100; priced++; }
+  }
+  return `<section class="qv" aria-label="额度折合 API 美金">
+    <h2 class="qv-lead">${priced ? `7 天额度还剩 <b>${aboutUsd(total)}</b>` : '额度'}</h2>
+    <p class="qv-note">${priced ? `${priced} 个账号合计，按 API 官方单价折算。` : '用掉 5% 以上后，会按 API 官方单价折算成美金。'}${tip('用这段时间实际花掉的 Token 按 API 单价算出美金，再除以额度下降的百分比。只算得到本机日志和经过网关的用量，在网页或其他设备上用掉的看不到，所以满额可能偏低。')}</p>
+    ${rows.map(({ a, cells }) => `<div class="qv-row">
+      <button type="button" class="qv-acct" data-account="${esc(a.id)}">${icon(a.provider)}<span><b>${esc(a.note || a.label || a.email || provider(a.provider))}</b><small>${esc([provider(a.provider), a.plan || cells.map(c => c.q?.plan).find(Boolean)].filter(Boolean).join(' · '))}</small></span></button>
+      ${cells.map((c, i) => quotaValueCell(c, VALUE_WINDOWS[i][1])).join('')}
+    </div>`).join('')}
+  </section>`;
+}
+
 function renderPoolCapacitySummary() {
   const ps = state?.quota_capacity?.pool_summary?.codex;
   if (!ps || (!ps.weekly_full_usd && !ps.five_hour_full_usd)) return '';
@@ -1054,11 +1113,12 @@ function overviewView() {
       <button type="button" class="primary" id="add-account">＋ 添加账号</button>
     </div>
   </div>
+  ${quotaValueSection()}
   ${banner}
   <div class="two-col desk-summary">${businessSummary()}${recoveryTimeline(accs)}</div>
   ${renderUnifiedQuotasSection()}
   <div class="section-head">
-    <h2>最近实时调用 ${pulse ? `<small>· 近 ${pulse.sample_size} 次成功率 ${pulse.success_rate}%${pulse.failed ? ` · ${pulse.failed} 失败` : ''}${pulse.slow ? ` · ${pulse.slow} 慢请求` : ''}</small>` : ''}</h2>
+    <h2>最近实时调用 ${pulse?.sample_size ? `<small>· 近 ${pulse.sample_size} 次成功率 ${pulse.success_rate}%${pulse.failed ? ` · ${pulse.failed} 失败` : ''}${pulse.slow ? ` · ${pulse.slow} 慢请求` : ''}</small>` : ''}</h2>
     <button type="button" class="text-btn" data-go="stream">打开完整实时监测 →</button>
   </div>
   ${streamTableHtml(liveRows, true)}
@@ -1072,7 +1132,7 @@ function overviewView() {
         ${cTop.length ? cTop.map(g => hairlineRow({
           title: g.label, sub: g.sub, val: tokens(g.tokens), share: g.share,
           clickable: true, attrs: `data-jump-consumer="${esc(g.id)}"`
-        })).join('') : '<div class="empty">正在读取全平台统计…</div>'}
+        })).join('') : `<div class="empty">${u ? '这段时间还没有用量' : '正在读取…'}</div>`}
       </div>
     </div>
     <div>
@@ -1084,7 +1144,7 @@ function overviewView() {
         ${pTop.length ? pTop.map(p => hairlineRow({
           title: p.label, badge: p.channel_label || '', val: tokens(p.tokens), share: p.share,
           clickable: true, attrs: `data-jump-provider="${esc(p.id)}" data-jump-plabel="${esc(p.label)}"`
-        })).join('') : '<div class="empty">正在读取算力出处…</div>'}
+        })).join('') : `<div class="empty">${u ? '这段时间还没有用量' : '正在读取…'}</div>`}
       </div>
     </div>
   </div>`;
@@ -1205,11 +1265,11 @@ function renderUnifiedQuotasSection() {
   const checks = (uq.cross_source_checks || []).filter(w => uqWindows({ provider: w.provider, windows: [w] }).length);
   const dp = uq.dispatch_pool || {};
   const dpProviders = dp.providers || [];
+  const companions = [srcs.cockpit, srcs.magpie, srcs.t3_pool].filter(x => x?.state && x.state !== 'never_synced');
   const sourcePills = [
     uqSourcePill(srcs.hg, true),
-    uqSourcePill(srcs.cockpit),
-    uqSourcePill(srcs.magpie),
-    uqSourcePill(srcs.t3_pool),
+    // Optional companions are listed only once they have reported.
+    ...companions.map(x => uqSourcePill(x)),
   ].join('');
 
   if (!allCards.length && !dpProviders.length) {
@@ -1217,7 +1277,7 @@ function renderUnifiedQuotasSection() {
       <h2>统一额度</h2>
       <div class="ext-source-bar">${sourcePills}</div>
     </div>
-    <div class="empty">暂无订阅额度数据，可点击右上角添加账号或开启端侧同步。</div>`;
+    <div class="empty">暂无订阅额度数据，点右上角添加账号。</div>`;
   }
 
   const cards = allCards.filter(uqMatchFilter);
@@ -1357,8 +1417,8 @@ function renderUnifiedQuotasSection() {
     <div class="chips">
       <button type="button" class="chip ${uqFilter === 'all' ? 'active' : ''}" data-uq-filter="all">全部</button>
       <button type="button" class="chip ${uqFilter === 'low' ? 'active' : ''}" data-uq-filter="low">快见底 / 异常</button>
-      <button type="button" class="chip ${uqFilter === 't3' ? 'active' : ''}" data-uq-filter="t3">T3 派活</button>
-      <button type="button" class="chip ${uqFilter === 'merged' ? 'active' : ''}" data-uq-filter="merged">多源合体</button>
+      ${dpProviders.length ? `<button type="button" class="chip ${uqFilter === 't3' ? 'active' : ''}" data-uq-filter="t3">T3 派活</button>` : ''}
+      ${companions.length ? `<button type="button" class="chip ${uqFilter === 'merged' ? 'active' : ''}" data-uq-filter="merged">多源合体</button>` : ''}
     </div>
     ${reconStrip}
   </div>
@@ -2019,6 +2079,7 @@ function consumersView() {
         <div><div class="kpi-sub">近 13 周活跃热力 · 连续 ${d.heatmap?.streak_days || 0} 天 · 日均 ${tokens(d.heatmap?.daily_avg_tokens)}</div><div class="chart-canvas chart-md" id="ec-heatmap" role="img" aria-label="近 13 周热力图"></div></div>
         <div><div class="kpi-sub">24 小时节律（东京时间）</div><div class="chart-canvas chart-md" id="ec-rhythm" role="img" aria-label="24 小时节律图"></div></div>
       </div>`
+    : cMode === 'matrix' && lvl.level === 1 ? usageMatrix(d, 'agent')
     : `<div class="chart-canvas chart-lg" id="ec-consumer-hier" role="img" aria-label="消耗层级交互图"></div>
        <div class="stage-hint">${lvl.level === 1 ? '一级大类视图：点击任意区块进入具体业务或工具。' : lvl.level === 2 ? '二级明细视图：点击「应用甲 / 应用乙 / 电商」等继续拆解内部用途；点击顶部面包屑返回。' : `${esc(lvl.app.label)} 内部用途拆解（三级最细粒度）。`}</div>`;
 
@@ -2060,12 +2121,13 @@ function consumersView() {
     </div>
   </div>
 
-  <div class="drill-grid">
+  <div class="${cMode === 'matrix' && lvl.level === 1 ? '' : 'drill-grid'}">
     <section class="stage">
       <div class="stage-bar">
         <div class="crumbs">${crumbs.join('')}</div>
         <div class="head-tools">
           <div class="seg" role="tablist" aria-label="图表视图">
+            <button type="button" class="seg-btn ${cSubTab !== 'activity' && cMode === 'matrix' ? 'active' : ''}" data-cmode="matrix">对照表</button>
             <button type="button" class="seg-btn ${cSubTab !== 'activity' && cMode === 'treemap' ? 'active' : ''}" data-cmode="treemap">矩形图</button>
             <button type="button" class="seg-btn ${cSubTab !== 'activity' && cMode === 'sunburst' ? 'active' : ''}" data-cmode="sunburst">旭日图</button>
           </div>
@@ -2130,6 +2192,38 @@ function consumersView() {
   </div>`;
 }
 
+// --- 用量对照表：行是主角，列是另一侧，底色深浅表示多少 ---
+function usageMatrix(d, rowKey, rowMax = 8, colMax = 6) {
+  const colKey = rowKey === 'agent' ? 'provider' : 'agent';
+  const value = f => chartMetric === 'cost' ? f.cost_usd || 0 : chartMetric === 'requests' ? f.requests || 0 : f.tokens || 0;
+  const show = v => chartMetric === 'cost' ? formatCapUsd(v) : chartMetric === 'requests' ? num(v) : tokens(v);
+  const axis = (key, max) => {
+    const sums = new Map();
+    for (const f of d.flows || []) {
+      const e = sums.get(f[key + '_id']) || { id: f[key + '_id'], label: f[key + '_label'], sum: 0 };
+      e.sum += value(f);
+      sums.set(e.id, e);
+    }
+    const all = [...sums.values()].filter(e => e.sum > 0).sort((x, y) => y.sum - x.sum);
+    if (all.length <= max) return all;
+    const tail = all.slice(max - 1);
+    return [...all.slice(0, max - 1), { id: '__rest__', label: `其他 ${tail.length} 个`, sum: tail.reduce((n, e) => n + e.sum, 0), ids: new Set(tail.map(e => e.id)) }];
+  };
+  const rows = axis(rowKey, rowMax), cols = axis(colKey, colMax);
+  if (!rows.length) return '<div class="empty">这段时间还没有用量</div>';
+  const has = (e, id) => e.ids ? e.ids.has(id) : e.id === id;
+  const cell = (r, c) => (d.flows || []).reduce((n, f) => n + (has(r, f[rowKey + '_id']) && has(c, f[colKey + '_id']) ? value(f) : 0), 0);
+  const grid = rows.map(r => cols.map(c => cell(r, c)));
+  const peak = Math.max(...grid.flat(), 1e-9), total = rows.reduce((n, r) => n + r.sum, 0);
+  return `<div class="mx-scroll"><table class="mx">
+    <thead><tr><th scope="col">${rowKey === 'agent' ? '谁在用' : '谁提供'}</th><th scope="col">合计</th>${cols.map(c => `<th scope="col" class="mx-c" title="${esc(c.label)}">${esc(truncate(c.label, 18))}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map((r, i) => `<tr>
+      <th scope="row">${rowKey === 'provider' && !r.ids ? `<button type="button" class="mx-name" data-pdrill-id="${esc(r.id)}" data-pdrill-label="${esc(r.label)}">${esc(r.label)}</button>` : `<span class="mx-name">${esc(r.label)}</span>`}</th>
+      <td class="mx-sum">${show(r.sum)}<small>${pct(r.sum / total * 100)}%</small></td>
+      ${grid[i].map((v, j) => `<td class="mx-c" title="${esc(`${r.label} × ${cols[j].label}`)}">${v > 0 ? `<span class="mx-cell" data-tint="${(6 + Math.sqrt(v / peak) * 28).toFixed(1)}">${show(v)}</span>` : '<span class="mx-zero">·</span>'}</td>`).join('')}
+    </tr>`).join('')}</tbody></table></div>`;
+}
+
 // --- 3. Providers View (谁提供 · 两级交互钻取 + 桑基流向) ---
 function providersView() {
   if (!unifiedData) return `<div class="page-head"><h1>谁提供</h1></div><div class="empty">${esc(unifiedError || '正在读取算力出处…')} <button type="button" class="text-btn" id="retry-insights">重试</button></div>`;
@@ -2156,6 +2250,7 @@ function providersView() {
     ? `<div class="chart-canvas chart-sankey" id="ec-sankey" role="img" aria-label="算力流向桑基图"></div><div class="stage-hint">悬停高亮整条链路；点击左侧供给平台直接进入二级账号详情。</div>`
     : pMode === 'trend'
       ? `<div class="chart-canvas chart-lg" id="ec-main-trend" role="img" aria-label="算力供给趋势图"></div>`
+      : pMode === 'matrix' && !isLevel2 ? usageMatrix(d, 'provider')
       : `<div class="chart-canvas chart-lg" id="ec-provider-hier" role="img" aria-label="供给平台层级交互图"></div>
          <div class="stage-hint">${!isLevel2 ? '一级供给视图：已将反代池还原为真实上游平台，点击任意区块查看具体账号与模型。' : `二级明细视图：当前展示「${esc(pDrill.provLabel)}」下的${pDrill.tab === 'models' ? '模型' : '具体账号'}分布。`}</div>`;
 
@@ -2190,12 +2285,13 @@ function providersView() {
     </div>
   </div>
 
-  <div class="${pMode === 'treemap' || pMode === 'sunburst' ? 'drill-grid' : ''}">
+  <div class="${pMode === 'treemap' || pMode === 'sunburst' || (pMode === 'matrix' && isLevel2) ? 'drill-grid' : ''}">
     <section class="stage">
       <div class="stage-bar">
         <div class="crumbs">${crumbs.join('')}</div>
         <div class="head-tools">
           <div class="seg" role="tablist" aria-label="视图模式">
+            <button type="button" class="seg-btn ${pMode === 'matrix' ? 'active' : ''}" data-pmode="matrix">对照表</button>
             <button type="button" class="seg-btn ${pMode === 'treemap' ? 'active' : ''}" data-pmode="treemap">矩形图</button>
             <button type="button" class="seg-btn ${pMode === 'sunburst' ? 'active' : ''}" data-pmode="sunburst">旭日图</button>
             <button type="button" class="seg-btn ${pMode === 'sankey' ? 'active' : ''}" data-pmode="sankey">流向图</button>
@@ -2259,7 +2355,7 @@ function mountCharts() {
     if ($('#ec-consumer-hier')) {
       const lvl = getConsumerLevelData(unifiedData);
       C.renderHierarchy('ec-consumer-hier', {
-        nodes: lvl.nodes, mode: cMode, metric: chartMetric,
+        nodes: lvl.nodes, mode: cMode === 'matrix' ? 'treemap' : cMode, metric: chartMetric,
         onSelect: node => {
           if (lvl.level === 1) { cDrill = { catId: node.id, appId: '' }; usageSearch = ''; render(); }
           else if (lvl.level === 2 && node.drillable) { cDrill.appId = node.id; usageSearch = ''; render(); }
@@ -2277,7 +2373,7 @@ function mountCharts() {
       if (pDrill.provId === '__others__') nodes = (nodes.find(n => n.id === '__others__')?.tail || []).map(p => ({ ...p, badge: p.channel_label || '', drillable: true }));
       else if (isLevel2) nodes = (pDrill.tab === 'models' ? (unifiedData.models || []) : (unifiedData.accounts || [])).map(r => ({ ...r, drillable: false }));
       C.renderHierarchy('ec-provider-hier', {
-        nodes, mode: pMode, metric: chartMetric,
+        nodes, mode: pMode === 'matrix' ? 'treemap' : pMode, metric: chartMetric,
         onSelect: node => enterProviderDrill(node.id, node.label)
       });
     }
@@ -2683,6 +2779,7 @@ function paintDynamicBars() {
   $$('[data-width]').forEach(el => { el.style.width = Math.max(0, Math.min(100, Number(el.dataset.width) || 0)) + '%'; });
   $$('[data-height]').forEach(el => { el.style.height = Math.max(0, Math.min(100, Number(el.dataset.height) || 0)) + '%'; });
   $$('[data-left]').forEach(el => { el.style.left = Math.max(0, Math.min(100, Number(el.dataset.left) || 0)) + '%'; });
+  $$('[data-tint]').forEach(el => { el.style.setProperty('--p', Number(el.dataset.tint) || 0); });
   $$('[data-bg]').forEach(el => { if (el.dataset.bg) el.style.backgroundColor = el.dataset.bg; });
 }
 

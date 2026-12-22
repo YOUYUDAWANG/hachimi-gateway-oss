@@ -1,38 +1,45 @@
-<h1 align="center"><img src="docs/media/hg.svg" alt="Hachimi Gateway · 自托管多模型 API 网关" width="100%"></h1>
+# Hachimi Gateway
 
-<p align="center"><strong>让应用固定调用 <code>slot/chat</code>，在中文管理台切换主模型和备用模型。</strong></p>
-<p align="center">
-  <a href="#快速开始">快速开始</a> · <a href="#一次请求怎么走">请求示例</a> · <a href="#用量采集">用量采集</a> · <a href="https://github.com/YOUYUDAWANG/hachimi-gateway-oss/issues">反馈问题</a> · <a href="LICENSE">MIT</a>
-</p>
+**你的 Claude 和 Codex 订阅，折合多少美金的 API？** 登录账号就能看到 5 小时和 7 天额度各值多少、还剩多少，以及额度被谁用掉了。
 
-Hachimi Gateway（HG）基于 [CLIProxyAPI v8](https://github.com/router-for-me/CLIProxyAPI)，沿用上游的协议适配和账号池，支持 OpenAI、Claude、Gemini 等接口。网关用 Go 运行，中文管理台独立启动，推理请求直接到网关。
+不需要反代，也不用改任何工具的设置。数据都存在你自己的电脑上。
 
-假设编辑器、聊天客户端和定时脚本都要用模型。想给聊天换个模型，可以只改一次 `slot/chat` 的配置。代码审查继续用 `slot/review`，两个任务各自配置备用顺序。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/quota-dark.png">
+  <img src="docs/media/quota.png" alt="首页显示三个账号的 5 小时和 7 天额度，各自折合多少美金、还剩多少">
+</picture>
 
-[![浅色管理台的业务模型页，展示主模型、备用顺序、调用量和切备次数](docs/media/slots.png)](docs/media/slots.png)
+*截图里的账号和数字都是虚构的。*
 
-*业务模型页 · 点击查看大图。本文截图使用本地演示数据，模型名称、用量与费用仅作示例。*
+[快速开始](#快速开始) · [美金是怎么算的](#美金是怎么算的) · [当网关用](#也可以当网关用) · [反馈问题](https://github.com/YOUYUDAWANG/hachimi-gateway-oss/issues)
 
-## 一次请求怎么走
+## 额度被谁用了，是谁提供的
 
-| 你想知道 | 在 HG 里看哪里 |
+同一份用量可以从两头看：**谁在用**按工具列，**谁提供**按平台列，点进平台能看到具体账号。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/who-dark.png">
+  <img src="docs/media/who.png" alt="对照表：每一行是一个工具，每一列是一个提供额度的平台，底色越重用得越多">
+</picture>
+
+| 用量来自 | 要做什么 |
 | --- | --- |
-| 换掉某个模型会影响哪些任务？ | **业务模型** 显示哪些槽位把它设为主用或备用。 |
-| 这次会选哪个账号？ | **调度试排** 预览候选账号和路由决策。运行时的额度和冷却状态可能变化。 |
-| 最后到底用了哪个模型？ | 查看响应头 `X-HG-Resolved-Model`。发生切备时，再看 `X-HG-Fallback-From`。 |
-| 哪个应用在消耗额度？ | 给不同应用设置 `/app/<标签>/v1` 入口，启用采集后按来源查看用量。 |
+| 本机的 Claude Code、Claude 桌面版里的 Code、Codex | 不用做，启动管理台后每分钟自动读一次 |
+| 经过本网关的请求 | 启动[用量采集器](#记录网关请求) |
 
-例如，给阅读器设置 `/app/reader/v1`，让它调用名为 `slot/chat` 的槽位。这里的 `reader` 用于归因，仍需有效的客户端密钥。
+读本机日志时，只取时间、模型、Token 数和会话编号，不保存对话内容。不想让它读，启动前设 `HGE_LOCAL_USAGE_INTERVAL=0`。
 
-```sh
-# 先按下方步骤接入上游，并在「业务模型」创建 slot/chat
-curl -i http://127.0.0.1:8317/app/reader/v1/chat/completions \
-  -H "Authorization: Bearer $(cat .hg-local/client-key)" \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"slot/chat","messages":[{"role":"user","content":"用一句话解释缓存命中。"}]}'
-```
+## 美金是怎么算的
 
-> 这条请求会实际调用上游，可能产生费用。只想验证网关能否启动，可以先用下面的模型列表请求。
+> 满额 ≈ 这段时间花掉的 Token 按 API 官方单价算出的美金 ÷ 额度下降的百分比
+
+例如 5 小时额度从 100% 降到 80%，这期间的用量按 API 单价值 $11，满额就约 $55。
+
+- 额度百分比每 10 分钟向官方查一次，查询本身不发推理请求。
+- 一个周期内用掉 5% 以上才开始估算，多个周期取加权平均。
+- 网页版和其他电脑上的用量它看不到，这时算出来的满额会**偏低**。
+- 能折算美金的目前是 Claude 和 Codex 订阅。Antigravity、Grok、Kimi 等可以看剩余百分比。
+- 这是估算，不是账单。
 
 ## 快速开始
 
@@ -66,7 +73,9 @@ export HG_MANAGEMENT_KEY_FILE="$PWD/.hg-local/management-key"
 .venv/bin/python admin-ui/server.py
 ```
 
-打开 [本机管理台](http://127.0.0.1:28401)，用 `.hg-local/admin-password` 中的密码登录。从 **工作台 → 添加账号** 接入自己的上游，再到 **业务模型 → 新建槽位** 选择可用的主模型和备用模型。网关与管理台共享 `.hg-local/model-slots.json`，修改槽位后无需重启网关。
+打开 [本机管理台](http://127.0.0.1:28401)，用 `.hg-local/admin-password` 中的密码登录。点 **工作台 → 添加账号** 登录 Claude 或 Codex，额度和用量就会出现在首页。美金要等额度用掉 5% 以上才会显示。
+
+只看额度的话，到这里就够了。两个程序都要开着：登录和查询额度由网关完成。要当网关用，再到 **业务模型 → 新建槽位** 选择主模型和备用模型。网关与管理台共享 `.hg-local/model-slots.json`，修改槽位后无需重启网关。
 
 > [!WARNING]
 > `.hg-local/` 含客户端密钥、管理密钥、初始密码和账号数据，请勿分享或提交。默认仅监听本机，请保持管理接口私有。排查问题时请先移除截图和日志中的密钥、邮箱及请求内容。
@@ -80,7 +89,36 @@ export HG_MANAGEMENT_KEY_FILE="$PWD/.hg-local/management-key"
 
 </details>
 
-## 用量采集
+## 也可以当网关用
+
+HG 基于 [CLIProxyAPI v8](https://github.com/router-for-me/CLIProxyAPI)，支持 OpenAI、Claude、Gemini 等接口。应用固定调用 `slot/chat` 这样的名字，要换模型时只在管理台改一次。
+
+![slot/chat 指向主模型，主模型不可用时切到备用模型](docs/media/hg.svg)
+
+[![业务模型页，展示主模型、备用顺序、调用量和切备次数](docs/media/slots.png)](docs/media/slots.png)
+
+### 一次请求怎么走
+
+| 你想知道 | 在 HG 里看哪里 |
+| --- | --- |
+| 换掉某个模型会影响哪些任务？ | **业务模型** 显示哪些槽位把它设为主用或备用。 |
+| 这次会选哪个账号？ | **调度试排** 预览候选账号和路由决策。运行时的额度和冷却状态可能变化。 |
+| 最后到底用了哪个模型？ | 查看响应头 `X-HG-Resolved-Model`。发生切备时，再看 `X-HG-Fallback-From`。 |
+| 哪个应用在消耗额度？ | 给不同应用设置 `/app/<标签>/v1` 入口，启用采集后按来源查看用量。 |
+
+例如，给阅读器设置 `/app/reader/v1`，让它调用名为 `slot/chat` 的槽位。这里的 `reader` 用于归因，仍需有效的客户端密钥。
+
+```sh
+# 先按快速开始接入上游，并在「业务模型」创建 slot/chat
+curl -i http://127.0.0.1:8317/app/reader/v1/chat/completions \
+  -H "Authorization: Bearer $(cat .hg-local/client-key)" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"slot/chat","messages":[{"role":"user","content":"用一句话解释缓存命中。"}]}'
+```
+
+> 这条请求会实际调用上游，可能产生费用。只想验证网关能否启动，可以用快速开始里的模型列表请求。
+
+### 记录网关请求
 
 [![深色实时监测页，展示来源、实际模型、首字延迟、速度和缓存命中率](docs/media/stream.png)](docs/media/stream.png)
 
@@ -113,6 +151,6 @@ sh scripts/test-channels.sh
 
 HG 是 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 的独立分支，保留上游 Go 模块路径和 [MIT 许可证](LICENSE)。详见[上游说明](README_UPSTREAM.md)、[采集器组件许可](admin-ui/collector/LICENSE.manager-parser)及 Apache ECharts 的[许可](admin-ui/vendor/LICENSE.echarts)与[声明](admin-ui/vendor/NOTICE.echarts)。
 
-这个公开快照包含网关、管理台和采集器。个人部署配置、账号映射和私有同步服务未随附。
+管理台里的 Claude 和 Codex 图标来自 [Lobe Icons](https://github.com/lobehub/lobe-icons)（MIT）。本项目与 Anthropic、OpenAI 没有关系。
 
 社区友链 · [LINUX DO](https://linux.do/)　｜　[提交问题或建议](https://github.com/YOUYUDAWANG/hachimi-gateway-oss/issues)

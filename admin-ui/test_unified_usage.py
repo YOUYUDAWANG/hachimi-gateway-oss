@@ -212,6 +212,51 @@ class UnifiedUsageTests(unittest.TestCase):
         self.assertEqual(l1, "demouser@example.org")
         self.assertEqual(l2, "demouser@example.org")
 
+    def test_same_request_from_both_magpie_readers_counts_once(self):
+        now = int(time.time()) * 1000 - 60000
+        base = dict(origin="magpie_session", agent="Claude Code", provider="local", model="claude-opus-5-6",
+                    session_id="s1", input_tokens=2, output_tokens=300, cache_read_tokens=9000, cache_write_tokens=10)
+        http = dict(base, timestamp_ms=now + 292)
+        cli = dict(base, timestamp_ms=now, request_id="req_1", account="me@example.org")
+        for order in ([http, cli], [cli, http]):
+            with unified_usage.connect(readonly=False) as db:
+                db.execute("DELETE FROM external_usage_events")
+            for ev in order + order:
+                unified_usage.ingest_batch({"device_id": "mac", "events": [ev]})
+            with unified_usage.connect() as db:
+                rows = [tuple(r) for r in db.execute("SELECT request_id, account FROM external_usage_events")]
+            self.assertEqual(rows, [("req_1", "me@example.org")])
+
+        distinct = [
+            dict(cli, request_id="req_2"),                                  # another real request, same second
+            dict(http, session_id="s2"), dict(http, output_tokens=301),     # other session / other usage
+            dict(http, timestamp_ms=now + 1292),                            # next second
+        ]
+        unified_usage.ingest_batch({"device_id": "mac", "events": distinct})
+        with unified_usage.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM external_usage_events").fetchone()[0], 5)
+
+    def test_mark_source_twins_is_reversible(self):
+        import subprocess
+        script = Path(__file__).resolve().parents[1] / "scripts" / "mark-source-twins.py"
+        now = int(time.time()) * 1000 - 60000
+        base = dict(origin="magpie_session", agent="Claude Desktop", provider="local", model="claude-opus-5-6",
+                    session_id="s1", output_tokens=300, cost_usd=1.5)
+        events = [dict(base, timestamp_ms=now + 5, account="me@example.org"),
+                  dict(base, timestamp_ms=now, request_id="r"), dict(base, timestamp_ms=now + 3005)]
+        with mock.patch.object(unified_usage, "_merge_source_twin", return_value=False):
+            unified_usage.ingest_batch({"device_id": "mac", "events": events})
+        def run(*args):
+            subprocess.run([sys.executable, str(script), "--db", str(unified_usage.db_path()), *args],
+                           check=True, capture_output=True)
+            with unified_usage.connect() as db:
+                return [tuple(r) for r in db.execute(
+                    "SELECT COALESCE(request_id,''), COALESCE(account,'') FROM external_usage_events "
+                    "WHERE dedup_reason='' ORDER BY timestamp_ms")]
+        self.assertEqual(len(run()), 3)
+        self.assertEqual(run("--apply"), [("r", "me@example.org"), ("", "")])
+        self.assertEqual(len(run("--undo")), 3)
+
     def test_ingest_token_generation_and_verification(self):
         tok = unified_usage.ensure_ingest_token()
         self.assertTrue(len(tok) >= 32)

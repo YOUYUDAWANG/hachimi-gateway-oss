@@ -1,10 +1,13 @@
 """Back-calculate estimated full USD & token capacity for 5h and weekly quota windows.
 
 Uses real usage_events token consumption + model_prices paired against observed
-quota percentage drops in hge_header_observations (zero extra upstream requests).
+quota percentage drops from response headers, or from the periodic quota poll when a
+provider sends no quota headers (zero extra upstream requests).
 """
 
 from collections import defaultdict
+from contextlib import closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -56,6 +59,102 @@ def _confidence_from_delta(total_delta_pct, n_cycles):
     if total_delta_pct >= 10.0:
         return 'medium'
     return 'low'
+
+
+# Subscription sessions the local CLIs report directly, without passing through HG.
+DIRECT_SESSIONS = {
+    'codex': "provider = 'chatgpt' AND (agent = 'Codex' OR agent LIKE 'Codex (%)')",
+    'claude': "provider IN ('local', 'anthropic', 'claude') AND agent LIKE 'Claude %' AND model LIKE 'claude%'",
+}
+
+
+def _direct_events(accounts, path, cutoff, now):
+    """Read subscription sessions only. Email cannot distinguish shared seats."""
+    owners = defaultdict(set)
+    for account in accounts:
+        email = str(account.get('email') or '').strip().casefold()
+        if account.get('provider') in DIRECT_SESSIONS and email and account.get('id'):
+            owners[(account['provider'], email)].add(account['id'])
+    unique = {key: next(iter(ids)) for key, ids in owners.items() if len(ids) == 1}
+    if not unique or not path.is_file():
+        return {}
+
+    events = defaultdict(list)
+    seen = set()
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            for provider in sorted({provider for provider, _ in unique}):
+                rows = db.execute(f"""
+                    SELECT account, timestamp_ms, COALESCE(NULLIF(served_model, ''), model),
+                           input_tokens, cache_read_tokens, cache_write_tokens,
+                           output_tokens, total_tokens, request_id, session_id
+                    FROM external_usage_events
+                    WHERE dedup_reason = '' AND failed = 0 AND origin = 'magpie_session'
+                      AND {DIRECT_SESSIONS[provider]}
+                      AND timestamp_ms > ? AND timestamp_ms <= ?
+                    ORDER BY timestamp_ms
+                """, (cutoff, now))
+                for email, ts, model, inp, read, write, out, total, request, session in rows:
+                    aid = unique.get((provider, str(email or '').strip().casefold()))
+                    if not aid or not model:
+                        continue
+                    counts = tuple(max(0, int(v or 0)) for v in (inp, read, write, out))
+                    key = (aid, request) if request else (aid, session, ts, model, counts)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    events[aid].append((ts, model, *counts, int(total or sum(counts))))
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        # Older installations may not have a compatible external ledger.
+        return {}
+    return events
+
+
+def _polled_cycles(path, account_id, cutoff):
+    """Group polled quota readings by window and reset time.
+
+    Providers such as Claude do not put quota in response headers, so the periodic
+    quota poll is the only record of how far each window has dropped.
+    """
+    if not path.is_file():
+        return {}
+    groups = defaultdict(list)
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            for at, raw in db.execute(
+                'SELECT at, data FROM observations WHERE account_id = ? AND at >= ? ORDER BY at',
+                (account_id, cutoff),
+            ):
+                q = json.loads(raw)
+                remaining, reset = q.get('remaining'), q.get('reset_at')
+                if q.get('window') not in ('five_hour', 'weekly') or q.get('scope'):
+                    continue
+                if not isinstance(remaining, (int, float)) or not isinstance(reset, (int, float)):
+                    continue
+                groups[(q['window'], round(reset / 60000) * 60000)].append((at, float(remaining), q.get('plan')))
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {}
+    cycles = defaultdict(list)
+    for (window, reset), points in groups.items():
+        values = [p[1] for p in points]
+        cycles[window].append((reset, points[0][0], points[-1][0], max(values), min(values), len(points), points[-1][2]))
+    return {w: sorted(rows, key=lambda r: r[2], reverse=True)[:6] for w, rows in cycles.items()}
+
+
+def _merge_direct(rows, direct, start, end):
+    """Recheck late HG arrivals that were missing during ingestion."""
+    if not direct:
+        return 0
+    local = defaultdict(list)
+    for ts, model, inp, read, write, out, _ in rows:
+        local[(model, inp or 0, read or 0, write or 0, out or 0)].append(ts)
+    added = 0
+    for row in direct:
+        ts = row[0]
+        if start < ts <= end and not any(abs(ts - t) <= 60000 for t in local.get(row[1:6], ())):
+            rows.append(row)
+            added += 1
+    return added
 
 
 def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None, lookback_days=14):
@@ -129,6 +228,7 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
         )
         c_write_expr = 'COALESCE(normalized_cache_creation_tokens, 0)' if has_norm_cw else '0'
 
+        direct = _direct_events(oauth_accounts, db_path.with_name('unified_usage.sqlite'), cutoff_ms, now)
         for a in oauth_accounts:
             aid = a.get('id')
             if not aid:
@@ -151,6 +251,7 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
             acct_where = '(' + ' OR '.join(match_clauses) + ')'
 
             acct_windows = {}
+            polled = None
             for win in ('five_hour', 'weekly'):
                 obs_rows = con.execute(
                     """
@@ -169,6 +270,10 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
                     """,
                     (aid, win, cutoff_ms),
                 ).fetchall()
+                if not obs_rows:
+                    if polled is None:
+                        polled = _polled_cycles(db_path.with_name('observations.sqlite'), aid, cutoff_ms)
+                    obs_rows = polled.get(win, [])
 
                 cycles = []
                 for reset_bucket, t_min, t_max, rem_max, rem_min, n_obs, plan in obs_rows:
@@ -183,7 +288,7 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
                         continue
                     ev_rows = con.execute(
                         f"""
-                        SELECT {model_expr}, {u_in_expr}, {c_read_expr}, {c_write_expr},
+                        SELECT timestamp_ms, {model_expr}, {u_in_expr}, {c_read_expr}, {c_write_expr},
                                COALESCE(output_tokens, 0), COALESCE(total_tokens, 0)
                         FROM usage_events
                         WHERE {acct_where} AND failed = 0
@@ -191,16 +296,20 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
                         """,
                         (*match_params, t_min, t_max),
                     ).fetchall()
+                    added = _merge_direct(ev_rows, direct.get(aid), t_min, t_max)
                     if not ev_rows:
                         continue
                     usd_sum = 0.0
                     tok_sum = 0
                     priced_n = 0
-                    for mdl, u_in, c_read, c_write, out_tok, tot_tok in ev_rows:
+                    direct_usd = 0.0
+                    for i, (_, mdl, u_in, c_read, c_write, out_tok, tot_tok) in enumerate(ev_rows):
                         tok_sum += int(tot_tok or 0)
                         cost = _calc_cost(p_map, mdl, int(u_in or 0), int(c_read or 0), int(c_write or 0), int(out_tok or 0))
                         if cost is not None:
                             usd_sum += cost
+                            if i >= len(ev_rows) - added:
+                                direct_usd += cost
                             priced_n += 1
                     priced_ratio = priced_n / len(ev_rows)
                     if usd_sum <= 0.01 or priced_ratio < 0.8:
@@ -217,6 +326,8 @@ def build_quota_capacity(accounts, quotas=None, usage_db_path=None, now_ms=None,
                         'used_to_pct': round(100.0 - float(rem_min), 1),
                         'delta_pct': round(delta_pct, 1),
                         'events': len(ev_rows),
+                        'direct_events': added,
+                        'direct_usd': round(direct_usd, 2),
                         'priced_ratio': round(priced_ratio, 3),
                         'spent_usd': round(usd_sum, 2),
                         'spent_tokens': tok_sum,
