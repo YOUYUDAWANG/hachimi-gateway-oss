@@ -4,7 +4,7 @@ package buildinfo
 const ProductName = "HachimiGateway"
 
 // ProductVersion is independent of the upstream compatibility version.
-var ProductVersion = "0.1.0-dev"
+var ProductVersion = "0.1.0"
 
 // UserAgent is used only where the gateway owns the default client identity.
 func UserAgent() string {
