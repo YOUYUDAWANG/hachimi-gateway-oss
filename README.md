@@ -104,6 +104,7 @@ export HG_MANAGEMENT_KEY_FILE="$PWD/.hg-local/management-key"
 <summary>自定义配置、OAuth 与系统依赖</summary>
 
 - [配置模板](config.example.yaml)列出了更多选项。使用前替换示例密钥，并确认监听地址。
+- 改过 `auth-dir` 的话，启动管理台前把 `HGE_AUTH_DIR` 设成同一个文件夹，否则 Codex 换模检测和凭证备份读不到账号。
 - 使用 Antigravity OAuth 前，请为网关进程设置自己的 `HG_ANTIGRAVITY_CLIENT_ID` 和 `HG_ANTIGRAVITY_CLIENT_SECRET`。
 - WebAuthn 用于通行密钥，密码登录可独立使用。管理台会在后台检查价格、插件更新和已配置账号的配额。部分主机监控功能依赖 macOS。
 

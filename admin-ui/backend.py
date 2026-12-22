@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from read_remote import collect, format_account_label, load_account_notes, masked, opaque
+from read_remote import collect, credential_dir, format_account_label, load_account_notes, masked, opaque
 import sanitize
 
 HOME = Path.home()
@@ -233,10 +233,14 @@ def credentials():
     return management('/credentials')['files']
 
 
+def auth_dir():
+    return credential_dir(HOME, DATA)
+
+
 def _load_disk_cred(name):
     if not name or '/' in name or '\\' in name or name.startswith('.'):
         return {}
-    path = HOME / '.cli-proxy-api' / name
+    path = auth_dir() / name
     if not path.is_file():
         return {}
     try:
@@ -2305,9 +2309,9 @@ def import_document(doc, overwrite=False):
                 raise Rejected('excluded_models 字段必须为字符串数组')
 
     matched_path = None
-    auth_dir = HOME / '.cli-proxy-api'
-    if auth_dir.exists():
-        for path in sorted(auth_dir.glob('*.json')):
+    folder = auth_dir()
+    if folder.exists():
+        for path in sorted(folder.glob('*.json')):
             try:
                 old = json.loads(path.read_text())
             except (ValueError, OSError):

@@ -65,6 +65,15 @@ def load_account_notes(data_dir=None):
         return {}
 
 
+def credential_dir(home, data_dir=None):
+    """Where the gateway keeps credential files: a scripts/init-local.py install has its own auths folder."""
+    override = os.getenv('HGE_AUTH_DIR')
+    if override:
+        return Path(override).expanduser()
+    local = Path(data_dir) / 'auths' if data_dir is not None else None
+    return local if local is not None and local.is_dir() else Path(home) / '.cli-proxy-api'
+
+
 def collect(history_db=None, data_dir=None, home_dir=None):
     now = int(time.time() * 1000)
     home = Path(home_dir) if home_dir is not None else Path.home()
@@ -72,7 +81,7 @@ def collect(history_db=None, data_dir=None, home_dir=None):
     accounts = []
     identities = {}
     errors = []
-    auth_dir = home / '.cli-proxy-api'
+    auth_dir = credential_dir(home, data_dir)
     if auth_dir.exists():
         for path in sorted(auth_dir.glob('*.json')):
             try:

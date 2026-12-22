@@ -148,8 +148,9 @@ def worker():
         # Recovery secrets remain private on the server; never return them to the UI.
         secrets_dir = folder / 'private'
         secrets_dir.mkdir(mode=0o700)
+        local_config = backend.DATA / 'config.yaml'
         paths = {
-            'gateway-config.yaml': Path('/opt/homebrew/etc/cliproxyapi.conf'),
+            'gateway-config.yaml': local_config if local_config.is_file() else Path('/opt/homebrew/etc/cliproxyapi.conf'),
             'management-key': backend.KEY_FILE,
             'admin-credential.json': backend.ADMIN_CREDENTIAL,
         }
@@ -159,7 +160,7 @@ def worker():
                 (secrets_dir / name_).chmod(0o600)
         auth = secrets_dir / 'credentials'
         auth.mkdir(mode=0o700)
-        for source in (backend.HOME / '.cli-proxy-api').glob('*.json'):
+        for source in backend.auth_dir().glob('*.json'):
             if source.is_symlink():
                 continue
             if source.stat().st_size > 2 * 1024 * 1024:
