@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="218" viewBox="0 0 1100 218" role="img" aria-labelledby="title desc">
+<title id="title">Hachimi Gateway</title><desc id="desc">Route slot/chat to a primary model or a fallback.</desc>
+<defs>
+<linearGradient id="bg" x2="1" y2=".3"><stop stop-color="#10151e"/><stop offset="1" stop-color="#152741"/></linearGradient>
+<pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#87a6d8" opacity=".24"/></pattern>
+</defs>
+<rect width="1100" height="218" rx="20" fill="url(#bg)"/>
+<rect x="512" width="588" height="218" rx="20" fill="url(#dots)"/>
+<g font-family="Arial,Helvetica,sans-serif">
+<rect x="44" y="39" width="47" height="47" rx="13" fill="#edf4ff"/>
+<text x="53" y="74" font-size="34" font-weight="bold" font-style="italic" fill="#142031">h.</text>
+<text x="109" y="69" fill="#a9c4ee" font-size="16" letter-spacing="3" font-weight="bold">SELF-HOSTED API GATEWAY</text>
+<text x="40" y="151" font-size="51" letter-spacing="-1.6" font-weight="bold" fill="#f7f9ff">Hachimi Gateway</text>
+</g>
+<g fill="none" stroke-width="3"><path d="M735 109H778 Q796 109 796 91V77 Q796 59 814 59H865" stroke="#67e3bc"/><path d="M778 109Q796 109 796 127V141Q796 159 814 159H865" stroke="#8ba7cc" stroke-dasharray="6 6"/></g>
+<g font-family="monospace" font-size="21" text-anchor="middle">
+<rect x="547" y="78" width="188" height="62" rx="14" fill="#264873" stroke="#7cb5ff"/><text x="641" y="116" fill="white">slot/chat</text>
+<rect x="865" y="31" width="183" height="56" rx="13" fill="#123b3d" stroke="#67e3bc"/><text x="956" y="66" fill="#8ef6d4">primary</text>
+<rect x="865" y="131" width="183" height="56" rx="13" fill="#1b2e49" stroke="#88a3c7"/><text x="956" y="166" fill="#c5daf8">fallback</text>
+</g><circle cx="780" cy="109" r="5" fill="#e5f4ff"/>
+</svg>
