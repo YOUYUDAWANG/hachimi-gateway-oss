@@ -1788,6 +1788,70 @@ dialog h2 { font-size: 18px; font-weight: 650; margin-bottom: 6px; padding-right
 .acc-meter .cap-est { display: block; font-size: 11px; color: var(--accent); margin-top: 2px; white-space: nowrap; }
 .quota-win-item .cap-detail { color: var(--ink); margin-top: 4px; }
 
+/* Keep data status and filtering context visible without adding dashboard cards. */
+.read-status { display:flex; align-items:center; justify-content:space-between; gap:8px; margin: 0 0 10px; font-size:12px; flex-wrap:wrap; }
+.read-status.warning { font-size:13px; }
+.operation-result { color:var(--ink-2); font-size:13px; margin:-4px 0 14px; overflow-wrap:anywhere; }
+.nav-badge:empty { display:none; }
+@media (max-width: 760px) {
+  .topbar { height:auto; }
+  .topbar-inner { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:0 8px; padding:0 12px; }
+  .brand { grid-row:1; grid-column:1; }
+  .topbar-actions { grid-row:1; grid-column:2; gap:5px; justify-content:flex-end; min-width:0; }
+  .topnav { grid-row:2; grid-column:1/-1; width:100%; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); overflow:visible; gap:2px; padding:3px 0 5px; }
+  .topnav .nav { justify-content:center; padding:3px 4px; min-height:44px; min-width:0; font-size:12px; white-space:normal; text-align:center; }
+  .topnav .nav-badge { display:none; }
+  .topbar .sync-status { display:block; font-size:10px; white-space:nowrap; }
+  html { scroll-padding-top:154px; }
+  #quick-menu { inset:52px 12px auto auto; width:min(340px,calc(100vw - 24px)); }
+  .stream-wrap { border:0; border-radius:0; }
+  .stream-table, .stream-table tbody { display:block; width:100%; }
+  .stream-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .stream-table tbody tr { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 12px; padding:8px 0; border-bottom:1px solid var(--line); }
+  .stream-table td { padding:0; border:0; white-space:normal; overflow-wrap:anywhere; min-width:0; }
+  .stream-table td:nth-child(1) { grid-area:1/1; }
+  .stream-table td:nth-child(2) { grid-area:2/1; }
+  .stream-table td:nth-child(3) { grid-area:3/1; color:var(--muted); }
+  .stream-table td:nth-child(4) { grid-area:4/1; }
+  .stream-table td:nth-child(10) { grid-area:2/2; align-self:start; }
+  .stream-table td:nth-child(12) { grid-area:1/2; text-align:right; align-self:center; font-weight:600; }
+  .stream-table td:is(:nth-child(5),:nth-child(6),:nth-child(7),:nth-child(8),:nth-child(9),:nth-child(11)) { display:none; }
+  .stream-table td .text-btn { min-height:44px; min-width:44px; }
+  .stream-table td:nth-child(10)::before { content:'耗时 '; color:var(--muted); }
+  .read-status button, #query-quotas { min-height:44px; }
+  .page-head .head-tools { gap:6px; }
+}
+@media (max-width:350px) {
+  .topbar .sync-status { display:none; }
+  .topnav .nav { font-size:11.5px; }
+}
+@media (max-width:760px) {
+  .stream-table td:nth-child(1) .text-btn::after { content:' · 详情 ›'; font-family:inherit; }
+  #reset-stream { min-height:44px; }
+  .topnav .nav-badge.err, .topnav .nav-badge.warn { display:inline-block; font-size:9px; padding-inline:3px; }
+  .topnav .nav { gap:3px; }
+}
+.acc-meter .cap-est { white-space:normal; overflow-wrap:anywhere; }
+.drill-button { color:inherit; font-weight:inherit; font-size:inherit; border:0; background:none; padding:0; text-align:left; overflow-wrap:anywhere; }
+.drill-button:hover { color:var(--accent); }
+@media (max-width:760px) {
+  .drill-button { min-height:44px; min-width:44px; }
+  .hrow:has(> .hrow-act :is(button, a, label, input, select)) > .hrow-act {
+    display:flex; grid-column:1/-1; grid-row:auto; flex-wrap:wrap; justify-content:flex-start;
+  }
+  .hrow-act :is(button, a, label) { min-height:44px; min-width:44px; display:inline-flex; align-items:center; justify-content:center; }
+  .hrow:has(> .hrow-act :is(button, a, label, input, select)) { grid-template-columns:minmax(0,1fr) auto; }
+  .hrow-main { min-width:0; overflow-wrap:anywhere; }
+}
+@media (max-width:760px) {
+  .topnav { grid-template-columns:repeat(12,minmax(0,1fr)); }
+  .topnav .nav { grid-column:span 3; }
+  .topnav .nav:nth-child(n+5) { grid-column:span 4; }
+}
+.operation-result details { margin-top:4px; }
+.operation-result summary { cursor:pointer; font-weight:500; }
+.operation-result ul { margin:6px 0 0; padding-left:18px; }
+
 /* 额度折合美金 */
 .qv { margin: 26px 0 34px; }
 .qv-lead { font-size: 30px; line-height: 1.25; font-weight: 640; letter-spacing: -0.025em; }
@@ -1836,3 +1900,11 @@ button.mx-name:hover { text-decoration: underline; text-underline-offset: 3px; }
 .uq-toolbar .chip { border: 0; background: none; color: var(--muted); padding: 5px 11px; border-radius: 99px; font-size: 12.5px; }
 .uq-toolbar .chip:hover { color: var(--ink); }
 .uq-toolbar .chip.active { color: var(--ink); background: var(--surface-2); font-weight: 600; }
+
+.qv-num.qv-status { font-size: 18px; letter-spacing: 0; overflow-wrap: anywhere; line-height: 1.5; }
+.qv-acct { min-height: 44px; }
+
+@media (max-width:760px) {
+  .topnav .nav { position:relative; white-space:nowrap; }
+  .topnav .nav-badge.err, .topnav .nav-badge.warn { position:absolute; top:1px; right:2px; white-space:nowrap; line-height:13px; }
+}

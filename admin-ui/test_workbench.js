@@ -181,15 +181,15 @@ test('first screen prices each window in USD and says so when it cannot yet', ()
   run(`state.accounts = [{ id: 'c', provider: 'claude', enabled: true, label: 'main' },
       { id: 'x', provider: 'codex', enabled: true, label: 'new' }, { id: 'off', provider: 'codex', enabled: false }];
     state.quotas = [
-      { account_id: 'c', window: 'five_hour', remaining: 80, reset_at: Date.now() + 3600000 },
-      { account_id: 'c', window: 'weekly', remaining: 50 },
+      { account_id: 'c', window: 'five_hour', remaining: 80, valid: true, stale: false, observed_at: Date.now()-1000, reset_at: Date.now() + 3600000 },
+      { account_id: 'c', window: 'weekly', remaining: 50, valid: true, stale: false, observed_at: Date.now()-1000 },
       { account_id: 'c', window: 'weekly', scope: 'opus', remaining: 1 },
-      { account_id: 'x', window: 'weekly', remaining: 98 }];
+      { account_id: 'x', window: 'weekly', remaining: 98, valid: true, stale: false, observed_at: Date.now()-1000 }];
     state.quota_capacity = { accounts: { c: { windows: {
       five_hour: { full_usd: 55, cycles: [{ full_usd: 50 }, { full_usd: 60 }] },
       weekly: { full_usd: 400, cycles: [{ full_usd: 400 }] } } } } };`);
   const html = run('quotaValueSection()');
-  for (const text of ['7 天额度还剩 <b>$200</b>', '$44<', '满额 $55<', '近 2 个周期 $50–$60', '再用一些就能折算美金']) {
+  for (const text of ['7 天剩余 · API 等值估算 <b>$200</b>', '$44<', '满额估算 $55<', '近 2 个周期 $50–$60', '暂无满额估算']) {
     assert.ok(html.includes(text), text);
   }
   assert.equal(html.match(/class="qv-row"/g).length, 2);
@@ -204,4 +204,39 @@ test('usage matrix folds the tail on both axes and transposes', () => {
   assert.ok(agents.includes('其他 5 个') && agents.includes('其他 3 个'));
   assert.ok(providers.includes('其他 7 个') && providers.includes('data-pdrill-id="p0"'));
   assert.doesNotMatch(agents + providers, /style=/);
+});
+
+test('homepage API-equivalent amount counts only current valid unscoped observations', () => {
+  const { run } = setup();
+  run(`
+    const ts = Date.now();
+    state.accounts = [{id:'fresh',enabled:true,provider:'claude'}, {id:'stale',enabled:true,provider:'codex'},
+      {id:'invalid',enabled:true,provider:'codex'}, {id:'unknown',enabled:true,provider:'claude'},
+      {id:'zero',enabled:true,provider:'codex'}, {id:'late',enabled:true,provider:'claude'},
+      {id:'reset',enabled:true,provider:'claude'}, {id:'off',enabled:false,provider:'codex'}];
+    state.quotas = [
+      {account_id:'fresh',window:'weekly',remaining:60,valid:true,stale:false,observed_at:ts-1000,reset_at:ts+90000},
+      {account_id:'fresh',window:'weekly',scope:'opus',remaining:1,valid:true,observed_at:ts-10},
+      {account_id:'stale',window:'weekly',remaining:60,valid:true,stale:true,observed_at:ts-1000},
+      {account_id:'invalid',window:'weekly',remaining:60,valid:false,stale:false,observed_at:ts-1000},
+      {account_id:'zero',window:'seven_day',remaining:0,valid:true,stale:false,observed_at:ts-1000},
+      {account_id:'late',window:'weekly',remaining:60,valid:true,stale:false,observed_at:ts-3600001},
+      {account_id:'reset',window:'weekly',remaining:60,valid:true,stale:false,observed_at:ts-1000,reset_at:ts-1},
+      {account_id:'off',window:'weekly',remaining:90,valid:true,observed_at:ts-1000}
+    ];
+    state.quota_capacity = {accounts:Object.fromEntries(state.accounts.map(a=>[a.id,{windows:{
+      weekly:{full_usd:100,remaining_pct:99,remaining_usd:99}
+    }}]))};
+  `);
+  const html = run('quotaValueSection()');
+  assert.match(html, /7 天剩余 · API 等值估算 <b>\$60<\/b>/);
+  assert.match(html, /2 \/ 7 个启用订阅账号/);
+  assert.match(html, /已过期/);
+  assert.match(html, /剩余额度未知/);
+  assert.doesNotMatch(html, /class="qv-num">\$100|class="qv-num">\$99/);
+  const rows = run('quotaValueRows().map(({a,cells})=>[a.id,cells[1].reading])');
+  assert.equal(rows.find(r=>r[0]==='fresh')[1].current,60);
+  assert.equal(rows.find(r=>r[0]==='zero')[1].current,0);
+  for (const id of ['stale','invalid','unknown','late','reset']) assert.equal(rows.find(r=>r[0]===id)[1].current,null,id);
+  assert.doesNotMatch(run("stateError='offline'; quotaValueSection()"), /7 天剩余 · API 等值估算 <b>/);
 });

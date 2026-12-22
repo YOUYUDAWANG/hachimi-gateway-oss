@@ -1,9 +1,13 @@
 // HG 2.0 Frontend — Task Navigation & 3-Level Drill-Down Analytics
 // Strict script-src 'self' CSP: zero inline styles, zero inline event handlers.
 
+let stateError = '', quotaResult = '', quotaFailures = [], quotaFailuresOpen = false, quotaAccountBusy = new Set();
 let state = null, view = 'overview', lastLoad = 0, loading = false, quotaBusy = false, oauth = null, pollTimer = null;
 let insightsData = null, insightsGeneration = 0, insightsError = '', insightDays = 1;
 let unifiedData = null, unifiedLoading = false, unifiedError = '', unifiedWindow = '7d', unifiedScope = 'all', unifiedProvider = '';
+let unifiedKey = '', unifiedPending = '', unifiedGeneration = 0;
+let streamKey = '', streamPending = '', streamGeneration = 0, streamDevices = [], streamReadAt = 0, streamSearchTimer = null;
+let inputComposing = false;
 let chartMetric = 'tokens';
 let uFilters = { model: '', project: '', agent: '' };
 let uBdTab = 'model', uTrendStack = 'agent', uBdExpanded = false;
@@ -18,9 +22,10 @@ let accTab = 'pool', accFilter = 'all', accSearch = '', includeDisabled = false;
 let sysTab = 'requests', logsKind = 'main', logsFilter = '', selectedErrorFile = '';
 let requestData = null, requestPage = 0, requestStatus = 'all', requestModel = '', requestApp = '', requestAccount = '', requestGeneration = 0;
 let requestError = '', requestResolved = '', impactData = null, impactError = '', impactLoading = false, impactModel = '';
-let mainLogsData = null, errorFilesData = null, errorDetailData = null, logsLoading = false;
-let healthData = null, healthLoading = false, pricesData = null, pricesSearch = '';
+let mainLogsData = null, errorFilesData = null, errorDetailData = null, errorDetailKey = '', logsLoading = false, logsError = '', logsGeneration = 0;
+let healthData = null, healthLoading = false, healthError = '', pricesData = null, pricesSearch = '';
 let pluginsChecking = false, pluginUpgrading = new Set(), passkeyBusy = false;
+let yamlOpen = false, yamlSaving = false;
 let yamlState = { loaded: false, loading: false, yaml: '', original: '', etag: '' };
 let grantCache = new Map(), govAliasesDraft = null, govExcludedDraft = null;
 let routingDraft = {}, routingExpected = {}, governanceBase = null;
@@ -174,6 +179,40 @@ const healthLabel = a => {
 };
 
 const quotaEntryFor = id => (state?.quota_report?.entries || []).find(e => e.entry_id === id) || null;
+function quotaReportWindow(entry, raw) {
+  const wins = entry?.windows || [];
+  if (raw.id != null) {
+    const exact = wins.find(w => w.window_id && String(raw.id) === w.window_id);
+    if (exact) return exact;
+  }
+  const scoped = wins.filter(w => w.window === raw.window && (!raw.scope || w.scope === raw.scope));
+  return scoped.length === 1 ? scoped[0] : null;
+}
+function quotaWindowStale(w) {
+  return w && (w.stale || ['stale', 'unknown'].includes(w.data_quality) || (Number.isFinite(w.reset?.next_reset_at_ms) && w.reset.next_reset_at_ms <= Date.now()));
+}
+function accountMeters(a) {
+  const raw = qs(a);
+  if (a.provider === 'antigravity') return agPools(raw);
+  const selected = new Map(byWindow(raw).map(q => [q.window, q]));
+  for (const q of raw) {
+    if (!selected.has(q.window)) selected.set(q.window, q);
+    else if (!selected.get(q.window).valid && (q.observed_at || 0) > (selected.get(q.window).observed_at || 0)) selected.set(q.window, q);
+  }
+  return [...selected.values()].sort(byOrder).slice(0, 2);
+}
+function accountMeter(a, q, entry) {
+  const w = quotaReportWindow(entry, q);
+  const unknown = w?.data_quality === 'unknown';
+  const stale = Boolean(q.stale || (Number.isFinite(q.reset_at) && q.reset_at <= Date.now()) || (w && !unknown && quotaWindowStale(w)));
+  const measured = Number.isFinite(q.remaining) && q.valid !== false && !q.placeholder && !stale && !unknown;
+  const label = q.placeholder ? '暂无' : unknown ? '未知' : stale ? '已过期' : measured ? pct(q.remaining) + '%' : '未知';
+  return `<div class="acc-meter"><div class="acc-meter-top"><span>${esc(wname(q.window))}</span><b class="${measured ? '' : 'muted'}">${label}</b></div>
+    <div class="meter-bar">${measured ? `<span class="meter-fill ${q.remaining <= 15 ? 'err' : q.remaining <= 35 ? 'warn' : ''}" data-width="${q.remaining}"></span>` : ''}</div>
+    ${measured && q.reset_at ? `<small class="muted">${esc(relative(q.reset_at))}</small>` : ''}
+    ${w?.sampled_at_ms && !measured ? `<small class="muted">上次采样 ${esc(syncAgo(w.sampled_at_ms))}</small>` : ''}
+    ${measured ? renderMeterCapacityLine(a.id, q.window, q) : ''}</div>`;
+}
 const quotaCapacityFor = id => state?.quota_capacity?.accounts?.[id] || null;
 function quotaCapacityWindow(accountId, win) {
   const entry = quotaCapacityFor(accountId);
@@ -182,7 +221,7 @@ function quotaCapacityWindow(accountId, win) {
   return entry.windows[norm] || null;
 }
 function formatCapUsd(v) {
-  if (!Number.isFinite(Number(v))) return '—';
+  if (v == null || !Number.isFinite(Number(v))) return '—';
   const n = Number(v);
   return n >= 100 ? `$${Math.round(n).toLocaleString('en-US')}` : `$${n.toFixed(n >= 10 ? 1 : 2)}`;
 }
@@ -195,11 +234,13 @@ function formatCapTokens(n) {
   return `${Math.round(v)} tok`;
 }
 const capConfidenceLabel = c => c === 'high' ? '高可信' : c === 'medium' ? '中可信' : '低可信';
-function renderMeterCapacityLine(accountId, win) {
+function renderMeterCapacityLine(accountId, win, q) {
   const cap = quotaCapacityWindow(accountId, win);
-  if (!cap || !Number.isFinite(Number(cap.full_usd))) return '';
+  if (!cap || q?.scope || cap.full_usd == null || !Number.isFinite(cap.full_usd) || cap.full_usd <= 0) return '';
   const tokStr = formatCapTokens(cap.full_tokens);
-  const remPart = cap.remaining_usd != null ? ` · 剩 ${formatCapUsd(cap.remaining_usd)}` : '';
+  const a = state?.accounts?.find(a=>a.id === accountId);
+  const reading = a && q && !q.scope ? quotaValueReading(a, q, cap, Date.now()) : null;
+  const remPart = reading?.currentUsd != null ? ` · 剩 ${formatCapUsd(reading.currentUsd)}` : '';
   const tip = `基于近 ${cap.sample_cycles} 个周期（累计变化 ${cap.sample_delta_pct}%）实耗反推 · 满额 ≈ ${formatCapUsd(cap.full_usd)}${tokStr ? ' / ' + tokStr : ''}（${capConfidenceLabel(cap.confidence)}）`;
   return `<small class="cap-est mono" title="${esc(tip)}">满额 ≈ ${esc(formatCapUsd(cap.full_usd))}${esc(remPart)}</small>`;
 }
@@ -207,49 +248,71 @@ function renderMeterCapacityLine(accountId, win) {
 const VALUE_WINDOWS = [['five_hour', '5 小时额度'], ['weekly', '7 天额度']];
 // An estimate this rough reads better without cents.
 const aboutUsd = n => n >= 10 ? '$' + Math.round(n).toLocaleString('en-US') : '$' + n.toFixed(1);
+// Only a current, valid observation is eligible for an API-equivalent remainder.
+function quotaValueReading(a, q, cap, now) {
+  const full = Number.isFinite(cap?.full_usd) && cap.full_usd > 0 ? cap.full_usd : null;
+  const valid = q?.valid === true && Number.isFinite(q.remaining) && q.remaining >= 0 && q.remaining <= 100;
+  const timed = Number.isFinite(q?.observed_at) && q.observed_at > 0 && q.observed_at <= now + 60000;
+  const report = q ? quotaReportWindow(quotaEntryFor(a.id), q) : null;
+  const expired = Boolean(q && (q.stale || (timed && now - q.observed_at > 3600000) ||
+    (Number.isFinite(q.reset_at) && q.reset_at <= now) || (report && report.data_quality !== 'unknown' && quotaWindowStale(report))));
+  const stateUnavailable = Boolean(stateError || needsSignIn(a));
+  const stale = expired || stateUnavailable;
+  const current = !stale && valid && timed && report?.data_quality !== 'unknown' ? q.remaining : null;
+  const status = expired ? '读数已过期' : needsSignIn(a) ? '需重授权' : stateError && q ? '上次结果' : '剩余额度未知';
+  return { full, current, stale, status, prior: stale && valid && timed ? q.remaining : null,
+    currentUsd: current !== null && full !== null ? full * current / 100 : null };
+}
 function quotaValueRows() {
+  const now = Date.now();
   return (state?.accounts || []).filter(a => a.enabled && a.kind !== 'api_key').map(a => {
     const cells = VALUE_WINDOWS.map(([win]) => {
       const q = (state.quotas || []).filter(x => x.account_id === a.id && !x.scope && !x.placeholder &&
-        (x.window === win || (win === 'weekly' && x.window === 'seven_day'))).sort(byOrder)[0] || null;
-      return { win, q, cap: quotaCapacityWindow(a.id, win) };
+        (x.window === win || (win === 'weekly' && x.window === 'seven_day')))
+        .sort((x,y) => (Number.isFinite(y.observed_at) ? y.observed_at : -Infinity) -
+          (Number.isFinite(x.observed_at) ? x.observed_at : -Infinity) || byOrder(x,y))[0] || null;
+      const cap = quotaCapacityWindow(a.id, win);
+      return { win, q, cap, reading: quotaValueReading(a, q, cap, now) };
     });
     return { a, cells };
-  }).filter(r => r.cells.some(c => c.cap || Number.isFinite(c.q?.remaining)))
-    .sort((x, y) => (y.cells[1].cap?.full_usd || 0) - (x.cells[1].cap?.full_usd || 0));
+  }).filter(r => r.cells.some(c => c.cap || c.q))
+    .sort((x, y) => {
+      const rank = r => r.cells[1].reading.currentUsd !== null ? 2 : r.cells[1].reading.current !== null ? 1 : 0;
+      return rank(y) - rank(x) || (y.cells[1].reading.currentUsd || 0) - (x.cells[1].reading.currentUsd || 0) ||
+        (y.cells[1].reading.full || 0) - (x.cells[1].reading.full || 0);
+    });
 }
-function quotaValueCell({ win, q, cap }, label) {
-  const left = Number.isFinite(q?.remaining) ? Math.max(0, Math.min(100, q.remaining)) : cap?.remaining_pct;
-  const full = Number(cap?.full_usd);
-  const reset = q?.reset_at > Date.now() ? relative(q.reset_at) : '';
-  if (!Number.isFinite(left) && !(full > 0)) return `<div class="qv-cell"><h3>${label}</h3><span class="muted">没有这个窗口</span></div>`;
-  const tone = left <= 15 ? 'err' : '';
-  const past = (cap?.cycles || []).map(c => Number(c.full_usd)).filter(Number.isFinite);
+function quotaValueCell({ q, cap, reading }, label) {
+  const { current:left, full, status, prior, currentUsd } = reading;
+  const reset = left !== null && q?.reset_at > Date.now() ? relative(q.reset_at) : '';
+  const past = (cap?.cycles || []).map(c => c.full_usd).filter(v => Number.isFinite(v) && v > 0);
   const range = past.length > 1 && Math.round(Math.min(...past)) !== Math.round(Math.max(...past))
     ? `近 ${past.length} 个周期 ${aboutUsd(Math.min(...past))}–${aboutUsd(Math.max(...past))}` : '';
-  const priced = full > 0;
+  const fullLabel = full !== null ? `满额估算 ${aboutUsd(full)}` : '';
+  if (left === null) {
+    const history = prior !== null ? `上次读数 ${pct(prior)}% · ${syncAgo(q.observed_at)}` : '';
+    return `<div class="qv-cell"><h3>${label}</h3><div class="qv-num qv-status muted">${status}</div>
+      <div class="qv-sub">${esc([fullLabel,history,range].filter(Boolean).join(' · ') || '暂无可用窗口读数')}</div></div>`;
+  }
   return `<div class="qv-cell">
     <h3>${label}</h3>
-    <div class="qv-num">${priced ? aboutUsd(full * (Number.isFinite(left) ? left / 100 : 1)) : `${pct(left)}%`}<small>${priced ? `满额 ${aboutUsd(full)}` : '剩余'}</small></div>
-    <div class="meter-bar"><span class="meter-fill ${tone}" data-width="${Number.isFinite(left) ? left : 0}"></span></div>
-    <div class="qv-sub">${esc([priced && Number.isFinite(left) ? `剩 ${pct(left)}%` : '', reset, range, priced ? '' : '再用一些就能折算美金'].filter(Boolean).join(' · '))}</div>
+    <div class="qv-num">${currentUsd !== null ? aboutUsd(currentUsd) : pct(left) + '%'}<small>${currentUsd !== null ? esc(fullLabel) : '剩余'}</small></div>
+    <div class="meter-bar"><span class="meter-fill ${left <= 15 ? 'err' : ''}" data-width="${left}"></span></div>
+    <div class="qv-sub">${esc([currentUsd !== null ? '剩 ' + pct(left) + '%' : '暂无满额估算', reset, range].filter(Boolean).join(' · '))}</div>
   </div>`;
 }
 function quotaValueSection() {
   const rows = quotaValueRows();
   if (!rows.length) return (state?.accounts || []).length ? '' : `<section class="qv">
     <h2 class="qv-lead">先登录一个账号</h2>
-    <p class="qv-note">登录后就能看到 5 小时和 7 天额度折合多少美金，不用把请求改走网关。本机 Claude Code 和 Codex 的用量会自动统计。</p>
+    <p class="qv-note">登录后就能看到 5 小时和 7 天额度折合多少美金的 API，不用把请求改走网关。本机 Claude Code 和 Codex 的用量会自动统计。</p>
   </section>`;
-  let total = 0, priced = 0;
-  for (const r of rows) {
-    const { q, cap } = r.cells[1];
-    const left = Number.isFinite(q?.remaining) ? q.remaining : cap?.remaining_pct;
-    if (cap?.full_usd > 0 && Number.isFinite(left)) { total += cap.full_usd * left / 100; priced++; }
-  }
-  return `<section class="qv" aria-label="额度折合 API 美金">
-    <h2 class="qv-lead">${priced ? `7 天额度还剩 <b>${aboutUsd(total)}</b>` : '额度'}</h2>
-    <p class="qv-note">${priced ? `${priced} 个账号合计，按 API 官方单价折算。` : '用掉 5% 以上后，会按 API 官方单价折算成美金。'}${tip('用这段时间实际花掉的 Token 按 API 单价算出美金，再除以额度下降的百分比。只算得到本机日志和经过网关的用量，在网页或其他设备上用掉的看不到，所以满额可能偏低。')}</p>
+  const eligible = rows.flatMap(r=>[r.cells[1].reading.currentUsd]).filter(v=>v !== null);
+  const total = eligible.reduce((a,b)=>a+b,0);
+  const count = (state?.accounts || []).filter(a=>a.enabled && a.kind !== 'api_key').length;
+  return `<section class="qv" aria-label="额度 API 等值估算">
+    <h2 class="qv-lead">${eligible.length ? `7 天剩余 · API 等值估算 <b>${aboutUsd(total)}</b>` : '7 天剩余额度 · 暂无当前估算'}</h2>
+    <p class="qv-note">${eligible.length} / ${count} 个启用订阅账号纳入；仅合计有效读数，未计入过期、未知或缺少满额估算的账号。按 API 单价推算，非现金余额。${tip('用这段时间实际花掉的 Token 按 API 单价算出美金，再除以额度下降的百分比。只算得到本机日志和经过网关的用量，在网页或其他设备上用掉的看不到，所以满额可能偏低。')}</p>
     ${rows.map(({ a, cells }) => `<div class="qv-row">
       <button type="button" class="qv-acct" data-account="${esc(a.id)}">${icon(a.provider)}<span><b>${esc(a.note || a.label || a.email || provider(a.provider))}</b><small>${esc([provider(a.provider), a.plan || cells.map(c => c.q?.plan).find(Boolean)].filter(Boolean).join(' · '))}</small></span></button>
       ${cells.map((c, i) => quotaValueCell(c, VALUE_WINDOWS[i][1])).join('')}
@@ -337,7 +400,7 @@ function renderCodexQualitySection(a) {
   const headBadge = `<span class="pill ${codexQualityTone(cq.status)}">${esc(cq.badge || '未实测')}</span>`;
 
   return `<div class="sub-panel codex-quality-panel">
-    <div class="form-section-head"><h3>模型真伪与智商</h3>${headBadge}</div>
+    <div class="form-section-head"><h3>模型一致性与推理表现</h3>${headBadge}</div>
     <p class="hrow-sub">${esc(cq.routing_status === 'suspect' && cq.fp_status === 'untested' ? cq.routing_reason : cq.reason)}${obsMeta ? ` · ${esc(obsMeta)}` : ''}</p>
     <div class="detail-list">
       <div class="detail-line"><span>模型指纹</span><span class="mono">${esc(fpSummary)}</span></div>
@@ -349,9 +412,10 @@ function renderCodexQualitySection(a) {
       <div class="detail-line"><span>近期流量参考</span><span class="mono">${esc(trafficRef)}</span></div>
     </div>
     ${iqTaskRows}
+    <p class="hrow-sub">指纹与校准题用于判断表现，不能单独证明模型身份。以下为真实请求，会消耗额度。</p>
     <div class="actions cq-actions">
       <button type="button" class="secondary" data-codex-probe="${esc(a.id)}" data-probe-mode="fingerprint" ${a.enabled ? '' : 'disabled'}>测模型指纹 (24 问)</button>
-      <button type="button" class="secondary" data-codex-probe="${esc(a.id)}" data-probe-mode="iq" ${a.enabled ? '' : 'disabled'}>IQ 智商实测 (4题 · ~600 tok)</button>
+      <button type="button" class="secondary" data-codex-probe="${esc(a.id)}" data-probe-mode="iq" ${a.enabled ? '' : 'disabled'}>推理校准 (4 题 · 约 600 tok)</button>
       <button type="button" class="secondary" data-codex-probe="${esc(a.id)}" data-probe-mode="light" ${a.enabled ? '' : 'disabled'}>轻量头探测 (~26 tok)</button>
     </div>
   </div>`;
@@ -532,7 +596,7 @@ function hairlineRow({ title, sub = '', badge = '', badgeKind = '', val, share, 
   return `<div class="hrow ${clickable ? 'clickable' : ''}" ${attrs}>
     <span class="hrow-bg" data-width="${fillPct}"></span>
     <div class="hrow-main">
-      <span class="hrow-title">${esc(title)}</span>
+      ${clickable ? `<button type="button" class="hrow-title drill-button" ${attrs}>${esc(title)}</button>` : `<span class="hrow-title">${esc(title)}</span>`}
       ${badge ? `<span class="pill ${badgeKind}">${esc(badge)}</span>` : ''}
       ${sub ? `<span class="hrow-sub">${esc(sub)}</span>` : ''}
     </div>
@@ -738,8 +802,8 @@ async function loadImpact(force = false) {
 }
 
 function slotsView() {
-  if (slotsLoading && !slotsData) return '<div class="empty">正在读取业务模型状态…</div>';
-  if (slotsError && !slotsData) return `<div class="warning">${esc(slotsError)} <button type="button" class="ghost-btn" id="retry-slots">重试</button></div>`;
+  if (!slotsData && !slotsError) return '<div class="page-head"><h1>业务模型</h1></div><div class="empty" role="status">正在读取业务模型状态…</div>';
+  if (slotsError && !slotsData) return `<div class="page-head"><h1>业务模型</h1></div><div class="warning">${esc(slotsError)} <button type="button" class="ghost-btn" id="retry-slots">重试</button></div>`;
   const d = slotsData || { summary: {}, slots: [], available_models: [] };
   const sum = d.summary || {};
   const all = d.slots || [];
@@ -1076,6 +1140,11 @@ function recoveryTimeline(accounts) {
     ${rows.length > 4 ? `<details id="recovery-more"><summary>还有 ${rows.length - 4} 项</summary>${rows.slice(4).map(line).join('')}</details>` : ''}</section>`;
 }
 
+function quotaResultHtml() {
+  return quotaResult ? `<div class="operation-result" role="status"><p>${esc(quotaResult)}</p>
+    ${quotaFailures.length ? `<details id="quota-failures" ${quotaFailuresOpen ? 'open' : ''}><summary>失败账号与原因（${quotaFailures.length}）</summary>
+      <ul>${quotaFailures.map(f => `<li><button class="text-btn" type="button" data-account="${esc(f.id)}">${esc(f.label)}</button> · ${esc(f.reason)}</li>`).join('')}</ul></details>` : ''}</div>` : '';
+}
 function overviewView() {
   const accs = activeAccounts();
   const limited = accs.filter(hasCooldown);
@@ -1096,7 +1165,7 @@ function overviewView() {
   const tone = broken.length || signin.length ? 'err' : limited.length ? 'warn' : '';
   const banner = `<div class="banner desk-banner ${tone}"><span>${esc(signals.join(' · '))}</span><div class="head-tools">
     ${tone ? '<button type="button" class="text-btn" data-shortcut="issues">查看异常账号</button>' : ''}
-    <button type="button" class="text-btn" id="query-quotas">刷新全部额度</button></div></div>`;
+    <button type="button" class="text-btn" id="query-quotas" ${quotaBusy || quotaAccountBusy.size ? 'disabled' : ''}>${quotaBusy ? '正在查询额度…' : '查询全部额度'}</button></div></div>`;
 
   // Quick 7d Top Macro Summary + Live 8-Row Invocation Pulse
   const u = unifiedData;
@@ -1115,13 +1184,16 @@ function overviewView() {
   </div>
   ${quotaValueSection()}
   ${banner}
+  ${quotaResultHtml()}
   <div class="two-col desk-summary">${businessSummary()}${recoveryTimeline(accs)}</div>
   ${renderUnifiedQuotasSection()}
   <div class="section-head">
     <h2>最近实时调用 ${pulse?.sample_size ? `<small>· 近 ${pulse.sample_size} 次成功率 ${pulse.success_rate}%${pulse.failed ? ` · ${pulse.failed} 失败` : ''}${pulse.slow ? ` · ${pulse.slow} 慢请求` : ''}</small>` : ''}</h2>
     <button type="button" class="text-btn" data-go="stream">打开完整实时监测 →</button>
   </div>
+  ${readStatus(streamError, streamLoading, streamReadAt, Boolean(streamData), 'retry-stream')}
   ${streamTableHtml(liveRows, true)}
+  ${readStatus(unifiedError, unifiedLoading, unifiedData?.generated_at, Boolean(unifiedData), 'retry-insights')}
   <div class="two-col">
     <div>
       <div class="section-head">
@@ -1132,7 +1204,7 @@ function overviewView() {
         ${cTop.length ? cTop.map(g => hairlineRow({
           title: g.label, sub: g.sub, val: tokens(g.tokens), share: g.share,
           clickable: true, attrs: `data-jump-consumer="${esc(g.id)}"`
-        })).join('') : `<div class="empty">${u ? '这段时间还没有用量' : '正在读取…'}</div>`}
+        })).join('') : `<div class="empty">${unifiedData ? '这段时间还没有用量' : esc(unifiedError || '正在读取…')}</div>`}
       </div>
     </div>
     <div>
@@ -1144,7 +1216,7 @@ function overviewView() {
         ${pTop.length ? pTop.map(p => hairlineRow({
           title: p.label, badge: p.channel_label || '', val: tokens(p.tokens), share: p.share,
           clickable: true, attrs: `data-jump-provider="${esc(p.id)}" data-jump-plabel="${esc(p.label)}"`
-        })).join('') : `<div class="empty">${u ? '这段时间还没有用量' : '正在读取…'}</div>`}
+        })).join('') : `<div class="empty">${unifiedData ? '这段时间还没有用量' : esc(unifiedError || '正在读取…')}</div>`}
       </div>
     </div>
   </div>`;
@@ -1558,7 +1630,7 @@ function accountRequestsButton(id, resolved = '') {
 }
 
 function streamTableHtml(events, compactMode = false) {
-  if (!events.length) return `<div class="stream-wrap"><div class="empty">${streamLoading ? '读取实时调用流…' : '当前筛选条件下暂无调用记录'}</div></div>`;
+  if (!events.length) return `<div class="stream-wrap"><div class="empty">${streamError && !streamData ? '未能取得调用记录' : streamLoading || !streamData ? '读取实时调用流…' : '当前筛选条件下暂无调用记录'}</div></div>`;
   return `<div class="stream-wrap" tabindex="0" role="region" aria-label="全平台实时调用监测流">
     <table class="stream-table">
       <thead><tr>
@@ -1608,8 +1680,12 @@ function streamTableHtml(events, compactMode = false) {
   </div>`;
 }
 
+function readStatus(error, busy, at, hasData, retryId) {
+  if (error) return `<div class="read-status warning" role="status"><span>${esc(error)}${hasData ? ' · 显示上次结果' : ' · 尚无结果'}${at ? '（' + esc(clockSec(at)) + ' JST）' : ''}</span><button class="text-btn" type="button" id="${retryId}">重试</button></div>`;
+  if (at && hasData) return `<p class="read-status muted">读取于 ${esc(clockSec(at))} JST${busy ? ' · 正在刷新…' : ''}</p>`;
+  return '';
+}
 function streamView() {
-  if (!streamData && !streamLoading) return `<div class="page-head"><h1>实时监测</h1></div><div class="empty">${esc(streamError || '正在拉取全平台调用流…')} <button type="button" class="text-btn" id="retry-stream">重试</button></div>`;
   const d = streamData || { events: [], pulse: {}, devices: [], total: 0 };
   const p = d.pulse || {};
   const hasIssue = (p.failed || 0) > 0 || (p.slow || 0) >= 5;
@@ -1618,15 +1694,15 @@ function streamView() {
     <h1>实时监测</h1>
     <div class="head-tools">
       <button type="button" class="live-pill" id="toggle-stream-live"><i class="dot ${streamLive ? '' : 'warn'}"></i>${streamLive ? '自动刷新 (10s)' : '已暂停刷新'}</button>
-      <button type="button" class="secondary" id="refresh-stream">${streamLoading ? '刷新中…' : '立即刷新'}</button>
+      <button type="button" class="secondary" id="refresh-stream" ${streamLoading ? 'disabled' : ''}>${streamLoading ? '刷新中…' : '立即刷新'}</button>
     </div>
   </div>
   <div class="pulse-bar">
     <div class="pulse-metrics">
-      <span><i class="dot ${hasIssue ? 'warn' : ''}"></i>近 ${p.sample_size || 0} 次调用</span>
-      <span>成功率 <b>${p.success_rate ?? 100}%</b></span>
-      <span>失败 <b class="${p.failed ? 's-status-err' : ''}">${p.failed || 0}</b></span>
-      <span>慢请求 ≥30s <b class="${p.slow ? 's-dur-warn' : ''}">${p.slow || 0}</b></span>
+      <span><i class="dot ${hasIssue ? 'warn' : ''}"></i>近 ${p.sample_size ?? '—'} 次调用</span>
+      <span>成功率 <b>${Number.isFinite(p.success_rate) && p.sample_size > 0 ? pct(p.success_rate) + '%' : '—'}</b></span>
+      <span>失败 <b class="${p.failed ? 's-status-err' : ''}">${p.failed ?? '—'}</b></span>
+      <span>慢请求 ≥30s <b class="${p.slow ? 's-dur-warn' : ''}">${p.slow ?? '—'}</b></span>
       <span>P95 耗时 <b>${secShort(p.p95_duration_ms)}</b></span>
       <span>平均缓存命中 <b>${p.avg_cache_hit_rate != null ? p.avg_cache_hit_rate + '%' : '—'}</b></span>
       <span>中位速度 <b>${p.median_tok_per_sec ? Math.round(p.median_tok_per_sec) + ' tok/s' : '—'}</b></span>
@@ -1637,30 +1713,32 @@ function streamView() {
     <div class="seg" role="group" aria-label="异常与来源过滤">
       ${[
         ['all', '全部'],
-        ['failed', `失败 (${p.failed || 0})`],
-        ['slow', `慢请求 (${p.slow || 0})`],
-        ['low_cache', `低缓存 (${p.low_cache || 0})`],
-        ['low_speed', `慢速 (${p.low_speed || 0})`],
+        ['failed', `失败 (${p.failed ?? '—'})`],
+        ['slow', `慢请求 (${p.slow ?? '—'})`],
+        ['low_cache', `低缓存 (${p.low_cache ?? '—'})`],
+        ['low_speed', `慢速 (${p.low_speed ?? '—'})`],
         ['gateway', '仅网关实时'],
         ['local', '仅本地会话']
-      ].map(([id, lb]) => `<button type="button" class="seg-btn ${streamFilter === id ? 'active' : ''}" data-sfilter="${id}">${lb}</button>`).join('')}
+      ].map(([id, lb]) => `<button type="button" class="seg-btn ${streamFilter === id ? 'active' : ''}" data-sfilter="${id}" aria-pressed="${streamFilter === id}">${lb}</button>`).join('')}
     </div>
     <div class="head-tools">
       <select class="select-sm" id="stream-device" aria-label="按设备筛选">
         <option value="">全部设备</option>
-        ${(d.devices || []).map(dv => `<option value="${esc(dv.id)}" ${streamDevice === dv.id ? 'selected' : ''}>${esc(dv.label)}</option>`).join('')}
+        ${streamDevices.map(dv => `<option value="${esc(dv.id)}" ${streamDevice === dv.id ? 'selected' : ''}>${esc(dv.label)}</option>`).join('')}
       </select>
       <select class="select-sm" id="stream-provider" aria-label="按平台筛选">
         <option value="">全部供给平台</option>
         ${[['antigravity', 'Antigravity'], ['chatgpt', 'ChatGPT'], ['claude', 'Claude'], ['cursor', 'Cursor'], ['xai', 'xAI (Grok)'], ['vertex', 'Google Vertex'], ['deepseek', 'DeepSeek']].map(([k, lb]) => `<option value="${k}" ${streamProvider === k ? 'selected' : ''}>${lb}</option>`).join('')}
       </select>
-      <input class="search-sm" id="stream-search" type="search" placeholder="搜索模型、业务、账号…" value="${esc(streamQ)}" autocorrect="off" autocapitalize="none" spellcheck="false">
+      <input class="search-sm" id="stream-search" type="search" aria-label="搜索调用记录" placeholder="搜索模型、业务、账号…" value="${esc(streamQ)}" autocorrect="off" autocapitalize="none" spellcheck="false">
+      ${streamFilter !== 'all' || streamDevice || streamProvider || streamQ ? '<button type="button" class="text-btn" id="reset-stream">清除筛选</button>' : ''}
     </div>
   </div>
+  ${readStatus(streamError, streamLoading, streamReadAt, Boolean(streamData), 'retry-stream')}
   ${streamTableHtml(d.events || [], false)}
   <div class="pagination">
     <button type="button" class="secondary" id="stream-prev" ${streamPage <= 0 ? 'disabled' : ''}>上一页</button>
-    <span>第 ${streamPage + 1} 页 · 匹配 ${num(d.total)} 条</span>
+    <span>第 ${streamPage + 1} 页 · 匹配 ${streamData ? num(d.total) + ' 条' : '待确认'}</span>
     <button type="button" class="secondary" id="stream-next" ${!d.has_more ? 'disabled' : ''}>下一页</button>
   </div>`;
 }
@@ -1777,7 +1855,7 @@ function kuFilterChipsHtml() {
     const devMeta = (unifiedData?.registered_devices || []).find(x => x.device_id === devId);
     chips.push({ kind: 'device', label: '设备', value: devMeta?.display_name || devId, mono: false });
   }
-  if (unifiedProvider) chips.push({ kind: 'provider', label: '供给', value: provider(unifiedProvider), mono: false });
+  if (view === 'usage-providers' && unifiedProvider) chips.push({ kind: 'provider', label: '供给', value: provider(unifiedProvider), mono: false });
   if (uFilters.model) chips.push({ kind: 'model', label: '模型', value: uFilters.model, mono: true });
   if (uFilters.project) chips.push({ kind: 'project', label: '项目', value: uFilters.project, mono: false });
   if (uFilters.agent) chips.push({ kind: 'agent', label: '工具', value: uFilters.agent, mono: false });
@@ -2061,8 +2139,16 @@ function kuRhythmHtml(d) {
   </section>`;
 }
 
+function usagePendingView(title) {
+  return `<div class="page-head"><h1>${title}</h1><div class="head-tools"><div class="seg" role="group" aria-label="时间范围">
+    ${['today', '1d', '7d', '30d', '90d', 'all'].map(w => `<button type="button" class="seg-btn ${unifiedWindow === w ? 'active' : ''}" data-uwin="${w}" aria-pressed="${unifiedWindow === w}">${winLabels[w]}</button>`).join('')}
+    </div></div></div>
+    ${kuFilterChipsHtml()}
+    ${readStatus(unifiedError, unifiedLoading, null, false, 'retry-insights')}
+    <div class="empty" role="status">${unifiedError ? '未取得统计数据，可重试或切换时间范围' : '正在读取统计数据…'}</div>`;
+}
 function consumersView() {
-  if (!unifiedData) return `<div class="page-head"><h1>谁在用</h1></div><div class="empty">${esc(unifiedError || '正在读取全平台统计…')} <button type="button" class="text-btn" id="retry-insights">重试</button></div>`;
+  if (!unifiedData) return usagePendingView('谁在用');
   const d = unifiedData, x = d.summary || {}, cmp = d.comparison || {};
   const devs = d.registered_devices || [];
   const filterDevs = devs.length ? devs.filter(dv => (dv.total_events || 0) > 0).map(dv => ({ device_id: dv.device_id, display_name: dv.display_name || dv.device_id })) : (d.devices || []).filter(dv => dv.id !== 'hg-clients').map(dv => ({ device_id: dv.id, display_name: dv.label }));
@@ -2087,7 +2173,7 @@ function consumersView() {
     <h1>谁在用</h1>
     <div class="head-tools">
       <div class="seg" role="group" aria-label="时间范围">
-        ${['today', '1d', '7d', '30d', '90d', 'all'].map(w => `<button type="button" class="seg-btn ${unifiedWindow === w ? 'active' : ''}" data-uwin="${w}">${winLabels[w]}</button>`).join('')}
+        ${['today', '1d', '7d', '30d', '90d', 'all'].map(w => `<button type="button" class="seg-btn ${unifiedWindow === w ? 'active' : ''}" data-uwin="${w}" aria-pressed="${unifiedWindow === w}">${winLabels[w]}</button>`).join('')}
       </div>
       <div class="seg" role="group" aria-label="指标">
         ${[['tokens', 'Token'], ['cost', '费用'], ['requests', '调用']].map(([m, lb]) => `<button type="button" class="seg-btn ${chartMetric === m ? 'active' : ''}" data-cmetric="${m}">${lb}</button>`).join('')}
@@ -2102,7 +2188,7 @@ function consumersView() {
   </div>
 
   ${kuFilterChipsHtml()}
-
+  ${readStatus(unifiedError, unifiedLoading, d.generated_at, true, 'retry-insights')}
   <div class="kpi-strip">
     <div class="kpi-item">
       <div class="kpi-label">总消耗 Token ${deltaTag(cmp.tokens_delta_pct)}</div>
@@ -2226,7 +2312,7 @@ function usageMatrix(d, rowKey, rowMax = 8, colMax = 6) {
 
 // --- 3. Providers View (谁提供 · 两级交互钻取 + 桑基流向) ---
 function providersView() {
-  if (!unifiedData) return `<div class="page-head"><h1>谁提供</h1></div><div class="empty">${esc(unifiedError || '正在读取算力出处…')} <button type="button" class="text-btn" id="retry-insights">重试</button></div>`;
+  if (!unifiedData) return usagePendingView('谁提供');
   const d = unifiedData, x = d.summary || {}, cmp = d.comparison || {};
   const isLevel2 = Boolean(pDrill.provId);
   const topNodes = buildProviderTop(d);
@@ -2258,7 +2344,7 @@ function providersView() {
     <h1>谁提供</h1>
     <div class="head-tools">
       <div class="seg" role="group" aria-label="时间范围">
-        ${['today', '1d', '7d', '30d', '90d', 'all'].map(w => `<button type="button" class="seg-btn ${unifiedWindow === w ? 'active' : ''}" data-uwin="${w}">${winLabels[w]}</button>`).join('')}
+        ${['today', '1d', '7d', '30d', '90d', 'all'].map(w => `<button type="button" class="seg-btn ${unifiedWindow === w ? 'active' : ''}" data-uwin="${w}" aria-pressed="${unifiedWindow === w}">${winLabels[w]}</button>`).join('')}
       </div>
       <button type="button" class="secondary" id="open-prices">单价表</button>
       <button type="button" class="secondary" id="export-usage-csv">导出</button>
@@ -2266,7 +2352,7 @@ function providersView() {
   </div>
 
   ${kuFilterChipsHtml()}
-
+  ${readStatus(unifiedError, unifiedLoading, d.generated_at, true, 'retry-insights')}
   <div class="kpi-strip">
     <div class="kpi-item">
       <div class="kpi-label">总供给 Token ${deltaTag(cmp.tokens_delta_pct)}</div>
@@ -2575,8 +2661,9 @@ function accountsView() {
       <input class="search-sm" id="search" type="search" aria-label="搜索邮箱、备注" placeholder="搜索邮箱、备注…" value="${esc(accSearch)}" autocorrect="off" autocapitalize="none" spellcheck="false">
       <label class="hrow-sub"><input type="checkbox" id="disabled-toggle" ${includeDisabled ? 'checked' : ''}> 含停用</label>
     </div>
-    <button type="button" class="text-btn" id="query-quotas">刷新全部额度</button>
+    <button type="button" class="text-btn" id="query-quotas" ${quotaBusy || quotaAccountBusy.size ? 'disabled' : ''}>${quotaBusy ? '正在查询额度…' : '查询全部额度'}</button>
   </div>
+  ${quotaResultHtml()}
   <div class="account-summary head-tools">
     <button class="chip" id="issues-toggle" aria-pressed="${issuesOnly}">只看异常 · ${issues.length}</button>
     <span class="muted" role="status">显示 ${rows.length} / ${state.accounts.length} 个账号 · 额度为剩余比例</span>
@@ -2584,7 +2671,7 @@ function accountsView() {
   </div>
   <div class="hairline-list">
     ${rows.length ? rows.map(a => {
-      const meters = a.provider === 'antigravity' ? agPools(qs(a)) : byWindow(qs(a)).slice(0, 2);
+      const meters = accountMeters(a);
       const qEntry = quotaEntryFor(a.id);
       const stKind = !a.enabled || a.health === 'disabled' ? '' : needsSignIn(a) || unavailable(a) ? 'err' : hasCooldown(a) ? 'warn' : '';
       const cdBrief = a.enabled && hasCooldown(a) ? cooldownBrief(a) : '';
@@ -2602,7 +2689,7 @@ function accountsView() {
           </span>
         </button>
         <div class="acc-meters">
-          ${meters.length ? meters.map(q => q.placeholder ? `<div class="acc-meter"><div class="acc-meter-top"><span>${esc(wname(q.window))}</span><span class="muted">暂无</span></div><div class="meter-bar"><span class="meter-fill" data-width="0"></span></div></div>` : `<div class="acc-meter"><div class="acc-meter-top"><span>${esc(wname(q.window))}</span><b>${pct(q.remaining)}%</b></div><div class="meter-bar"><span class="meter-fill ${q.remaining <= 15 ? 'err' : q.remaining <= 35 ? 'warn' : ''}" data-width="${q.remaining}"></span></div>${q.reset_at ? `<small class="muted">${esc(relative(q.reset_at))}</small>` : ''}${renderMeterCapacityLine(a.id, q.window)}</div>`).join('') : !hasCredit ? `<span class="hrow-sub">${esc(emptyQuotaText)}</span>` : ''}
+          ${meters.length ? meters.map(q => accountMeter(a, q, qEntry)).join('') : !hasCredit ? `<span class="hrow-sub">${esc(emptyQuotaText)}</span>` : ''}
           ${creditHtml}
         </div>
         <div class="hrow-act">›</div>
@@ -2652,24 +2739,26 @@ function systemView() {
     const rawLines = Array.isArray(mainLogsData) ? mainLogsData : (mainLogsData?.lines || []);
     const lines = logsFilter ? rawLines.filter(l => String(l).toLowerCase().includes(logsFilter.toLowerCase())) : rawLines;
     const errFiles = Array.isArray(errorFilesData) ? errorFilesData : (errorFilesData?.files || []);
-    const parsed = parseErrorLogDetail(errorDetailData);
+    const parsed = selectedErrorFile && (errorDetailData?.name || errorDetailData?.filename || errorDetailKey) === selectedErrorFile ? parseErrorLogDetail(errorDetailData) : null;
     return `${head}
     <div class="section-head">
-      <div class="seg"><button type="button" class="seg-btn ${logsKind === 'main' ? 'active' : ''}" data-logs-kind="main">实时日志</button><button type="button" class="seg-btn ${logsKind === 'errors' ? 'active' : ''}" data-logs-kind="errors">错误现场 (${errFiles.length})</button></div>
+      <div class="seg"><button type="button" class="seg-btn ${logsKind === 'main' ? 'active' : ''}" data-logs-kind="main">实时日志</button><button type="button" class="seg-btn ${logsKind === 'errors' ? 'active' : ''}" data-logs-kind="errors">错误现场 (${errorFilesData ? errFiles.length : '—'})</button></div>
       <div class="head-tools">
-        ${logsKind === 'main' ? `<input class="search-sm" id="logs-filter" placeholder="过滤关键字…" value="${esc(logsFilter)}">` : ''}
+        ${logsKind === 'main' ? `<input class="search-sm" id="logs-filter" aria-label="过滤日志关键字" placeholder="过滤关键字…" value="${esc(logsFilter)}">` : ''}
         <button type="button" class="secondary" id="refresh-logs">${logsLoading ? '刷新中…' : '刷新'}</button>
       </div>
     </div>
+    ${readStatus(logsError, logsLoading, null, Boolean(logsKind === 'main' ? mainLogsData : errorFilesData), 'refresh-logs-retry')}
     ${logsKind === 'main'
-      ? (lines.length ? `<div class="log-viewer">${lines.map(l => { const s = String(l); const c = /error|fatal|\b5\d\d\b/i.test(s) ? 'is-err' : /warn|\b429\b/i.test(s) ? 'is-warn' : ''; return `<div class="log-line ${c}">${esc(s)}</div>`; }).join('')}</div>` : '<div class="empty">暂无运行日志</div>')
+      ? (lines.length ? `<div class="log-viewer">${lines.map(l => { const s = String(l); const c = /error|fatal|\b5\d\d\b/i.test(s) ? 'is-err' : /warn|\b429\b/i.test(s) ? 'is-warn' : ''; return `<div class="log-line ${c}">${esc(s)}</div>`; }).join('')}</div>` : `<div class="empty">${!mainLogsData ? (logsError ? '未能取得日志' : '正在读取日志…') : logsFilter ? '没有匹配日志' : '暂无运行日志'}</div>`)
       : `<div class="error-split">
-          <div class="hairline-list">${errFiles.map(f => { const fn = typeof f === 'string' ? f : (f.name || ''); return `<button type="button" class="error-file-btn ${selectedErrorFile === fn ? 'active' : ''}" data-error-file="${esc(fn)}">${esc(fn)}</button>`; }).join('') || '<div class="empty">无错误转储</div>'}</div>
-          <div>${parsed ? `<h3>${esc(parsed.name)}</h3>${parsed.upstreamJson ? `<div class="json-viewer">${esc(parsed.upstreamJson)}</div>` : ''}${parsed.raw ? `<details class="sub-panel" ${parsed.upstreamJson ? '' : 'open'}><summary>原文</summary><div class="log-viewer">${esc(parsed.raw)}</div></details>` : ''}` : '<div class="empty">点击左侧错误文件查看详情</div>'}</div>
+          <div class="hairline-list">${errFiles.map(f => { const fn = typeof f === 'string' ? f : (f.name || ''); return `<button type="button" class="error-file-btn ${selectedErrorFile === fn ? 'active' : ''}" data-error-file="${esc(fn)}">${esc(fn)}</button>`; }).join('') || `<div class="empty">${errorFilesData ? '无错误转储' : logsError ? '未能取得错误文件目录' : '正在读取错误文件目录…'}</div>`}</div>
+          <div>${parsed ? `<h3>${esc(parsed.name)}</h3>${parsed.upstreamJson ? `<div class="json-viewer">${esc(parsed.upstreamJson)}</div>` : ''}${parsed.raw ? `<details class="sub-panel" ${parsed.upstreamJson ? '' : 'open'}><summary>原文</summary><div class="log-viewer">${esc(parsed.raw)}</div></details>` : ''}` : `<div class="empty">${selectedErrorFile ? logsLoading ? '读取所选文件…' : '未取得所选文件详情' : '选择错误文件查看详情'}</div>`}</div>
         </div>`}`;
   }
 
   if (sysTab === 'maint') {
+    if (!healthData) return head + readStatus(healthError, healthLoading, null, false, 'retry-health') + `<div class="empty">${healthError ? '未取得维护状态' : '正在读取维护状态…'}</div>`;
     const h = healthData || {}, cu = h.core_update || {}, ps = h.price_sync || {}, slim = h.slim_status || {}, pl = h.plugins || {};
     const beforeB = slim.before_bytes ?? ((slim.before_db_bytes || 0) + (slim.before_wal_bytes || 0));
     const afterB = slim.after_bytes ?? ((slim.after_db_bytes || 0) + (slim.after_wal_bytes || 0));
@@ -2703,6 +2792,7 @@ function systemView() {
       </div>`;
     }).join('');
     return `${head}
+    ${readStatus(healthError, healthLoading, null, true, 'retry-health')}
     <div class="hairline-list">
       <div class="hrow"><div class="hrow-main"><span class="hrow-title">CPA 网关内核自动跟踪</span><span class="pill ${cuTone}">${esc(cuTagLabel)}</span><span class="hrow-sub">${esc((cu.message || '每 6 小时自动检测上游新版本') + cuConflicts)}</span></div><div></div><div class="hrow-act"><button type="button" class="secondary" id="check-core-update">立即检查更新</button></div></div>
       <div class="hrow"><div class="hrow-main"><span class="hrow-title">模型单价自动巡检</span><span class="pill ${ps.state === 'ok' ? 'ok' : ''}">${ps.synced_at_ms ? syncAgo(ps.synced_at_ms) : '每 12h 自动'}</span><span class="hrow-sub">${esc(ps.message || '每 12 小时自动拉取官方价，发现新模型 1 小时内自动补齐')}</span></div><div></div><div class="hrow-act"><button type="button" class="secondary" id="sync-prices">立即同步</button></div></div>
@@ -2729,13 +2819,13 @@ function systemView() {
       <div class="head-tools"><button type="button" class="secondary" id="check-plugins-update" ${pluginsChecking ? 'disabled' : ''}>${pluginsChecking ? '检查中…' : '检查插件更新'}</button></div>
     </div>
     <div class="hairline-list">${pluginRows || '<div class="empty">未检测到已安装的 CPA 插件</div>'}</div>
-    <details class="sub-panel">
-      <summary>高级：在线编辑 config.yaml</summary>
+    <details id="yaml-panel" class="sub-panel" ${yamlOpen || yamlState.yaml !== yamlState.original ? 'open' : ''}>
+      <summary>高级：在线编辑 config.yaml${yamlState.yaml !== yamlState.original ? ' · 有未保存修改' : ''}</summary>
       <div class="actions">
-        <button type="button" class="secondary" id="load-yaml">${yamlState.loaded ? '重新读取' : '读取 config.yaml'}</button>
+        <button type="button" class="secondary" id="load-yaml" ${yamlState.loading ? 'disabled' : ''}>${yamlState.loaded ? '重新读取' : '读取 config.yaml'}</button>
         ${yamlState.loaded ? `<button type="button" class="primary" id="preview-yaml-diff">预览差异并保存</button><button type="button" class="text-btn" id="reset-yaml-draft">还原</button>` : ''}
       </div>
-      ${yamlState.loaded ? `<textarea id="yaml-editor" class="yaml-textarea" autocorrect="off" autocapitalize="none" spellcheck="false">${esc(yamlState.yaml)}</textarea>` : ''}
+      ${yamlState.loaded ? `<textarea id="yaml-editor" ${yamlState.loading ? 'disabled' : ''} class="yaml-textarea" aria-label="配置 YAML 草稿" autocorrect="off" autocapitalize="none" spellcheck="false">${esc(yamlState.yaml)}</textarea>` : ''}
     </details>`;
   }
 
@@ -2839,9 +2929,41 @@ function restoreControl(el) {
   replacement?.focus?.({ preventScroll: true });
 }
 
+function usageQuery() {
+  const q = new URLSearchParams({ window: unifiedWindow, scope: view === 'usage-consumers' ? unifiedScope : 'all' });
+  if (view === 'usage-providers' && unifiedProvider) q.set('provider', unifiedProvider);
+  if (view !== 'overview') for (const k of ['model', 'project', 'agent']) if (uFilters[k]) q.set(k, uFilters[k]);
+  return q.toString();
+}
+function streamQuery() {
+  const home = view === 'overview';
+  return new URLSearchParams({ page: String(home ? 0 : streamPage), size: '50', filter: home ? 'all' : streamFilter,
+    ...(!home && streamProvider ? { provider: streamProvider } : {}),
+    ...(!home && streamDevice ? { device: streamDevice } : {}),
+    ...(!home && streamQ.trim() ? { q: streamQ.trim() } : {})
+  }).toString();
+}
+function syncReadContexts() {
+  if (['overview', 'usage-consumers', 'usage-providers'].includes(view)) {
+    const key = usageQuery();
+    if (unifiedKey && unifiedKey !== key) { unifiedData = null; unifiedError = ''; unifiedKey = ''; }
+    unifiedLoading = unifiedPending === key;
+  }
+  if (['overview', 'stream'].includes(view)) {
+    const key = streamQuery();
+    if (streamKey && streamKey !== key) { streamData = null; streamError = ''; streamKey = ''; streamReadAt = 0; }
+    streamLoading = streamPending === key;
+  }
+}
 function render() {
-  if (!state) return;
+  if (!state || inputComposing) return;
+  syncReadContexts();
+  if ($('#yaml-panel')) yamlOpen = $('#yaml-panel').open;
+  if ($('#quota-failures')) quotaFailuresOpen = $('#quota-failures').open;
+  const streamWrap = $('#view').querySelector?.('.stream-wrap');
+  const tableScrollLeft = streamWrap?.scrollLeft || 0;
   const focus = $('#view').contains?.(document.activeElement) ? document.activeElement : null;
+  const selection = focus && typeof focus.selectionStart === 'number' ? [focus.selectionStart, focus.selectionEnd, focus.selectionDirection] : null;
   const moreOpen = view === 'overview' && $('#recovery-more')?.open;
   globalThis.HGCharts?.disposeAll?.();
   if ($('#nav-count')) $('#nav-count').textContent = state.accounts.length;
@@ -2880,8 +3002,12 @@ function render() {
   if (moreOpen && $('#recovery-more')) $('#recovery-more').open = true;
   paintDynamicBars();
   mountCharts();
-  $('#notice').innerHTML = (state.errors || []).length ? `<div class="warning">${state.errors.map(esc).join('；')}</div>` : '';
+  $('#notice').innerHTML = (stateError ? `<div class="warning read-status" role="status"><span>${esc(stateError)}${state.observed_at ? '（最后读取 ' + esc(clockSec(state.observed_at)) + ' JST）' : ''}</span><button type="button" class="text-btn" data-retry-state="1">重试</button></div>` : '') +
+    ((state.errors || []).length ? `<div class="warning">${state.errors.map(esc).join('；')}</div>` : '');
+  const newWrap = $('#view').querySelector?.('.stream-wrap');
+  if (newWrap) newWrap.scrollLeft = tableScrollLeft;
   restoreControl(focus);
+  if (selection && document.activeElement?.id === focus.id) document.activeElement.setSelectionRange?.(...selection);
 }
 
 function currentRoute() {
@@ -2900,6 +3026,8 @@ function applyRoute(route) {
 }
 
 function go(v) {
+  if ($('#yaml-panel')) yamlOpen = $('#yaml-panel').open;
+  if ($('#quota-failures')) quotaFailuresOpen = $('#quota-failures').open;
   if (!applyRoute(v)) return;
   location.hash = currentRoute();
   render();
@@ -2986,7 +3114,7 @@ function renderQuotaDetailSection(qEntry) {
     return `<div class="quota-win-item">
       <div class="quota-win-top">
         <span><strong>${esc(wname(w.window))}</strong>${esc(scopeLabel)} <span class="pill ${qualityTone(w.data_quality)}">${esc(qualityLabel(w.data_quality))}</span></span>
-        <span class="mono"><b>${esc(formatWindowAmount(w))}</b></span>
+        <span class="mono"><b>${quotaWindowStale(w) && w.data_quality !== 'unknown' ? '上次 ' : ''}${esc(formatWindowAmount(w))}</b></span>
       </div>
       <div class="quota-win-meta">
         <span>重置：${esc(formatWindowResetText(w.reset))}</span>
@@ -2994,9 +3122,13 @@ function renderQuotaDetailSection(qEntry) {
       </div>
       ${(() => {
         const cap = quotaCapacityWindow(qEntry.entry_id, w.window);
-        if (!cap) return '';
+        if (!cap || w.scope_type && w.scope_type !== 'shared_pool' || !Number.isFinite(cap.full_usd) || cap.full_usd <= 0) return '';
         const tokStr = formatCapTokens(cap.full_tokens);
-        const remStr = cap.remaining_usd != null ? ` · 当前剩余 ≈ ${formatCapUsd(cap.remaining_usd)}` : '';
+        const currentPct = w.usage?.remaining_percent;
+        const current = !stateError && qEntry.data_quality !== 'unknown' && !quotaWindowStale(w) &&
+          Number.isFinite(w.sampled_at_ms) && w.sampled_at_ms > 0 && w.sampled_at_ms <= Date.now() + 60000 && Date.now() - w.sampled_at_ms <= 3600000 &&
+          Number.isFinite(currentPct) && currentPct >= 0 && currentPct <= 100 && Number.isFinite(cap.full_usd);
+        const remStr = current ? ` · 剩余 API 等值 ≈ ${formatCapUsd(cap.full_usd * currentPct / 100)}` : '';
         const cycHtml = Array.isArray(cap.cycles) && cap.cycles.length
           ? `<div class="hrow-sub mono">实测反推：${cap.cycles.slice(0, 2).map(c => `${c.used_from_pct}%→${c.used_to_pct}% 耗 $${c.spent_usd} ⇒ 满额 ${formatCapUsd(c.full_usd)}`).join(' ｜ ')}</div>`
           : '';
@@ -3054,7 +3186,7 @@ function detail(id, openGrants = false) {
       ${isOAuth ? `<div class="detail-line"><span>凭证到期</span><span>${date(a.expires_at)}</span></div>` : ''}
     </div>
     <div class="actions">
-      <button type="button" class="primary" data-refresh-account="${esc(a.id)}" ${!a.enabled || !a.refresh_supported ? 'disabled' : ''}>刷新额度</button>
+      <button type="button" class="primary" data-refresh-account="${esc(a.id)}" ${!a.enabled || !a.refresh_supported || quotaBusy || quotaAccountBusy.has(a.id) ? 'disabled' : ''}>刷新额度</button>
       ${!isOAuth ? '<span class="hrow-sub">API Key 不支持单号实测，凭证测试仅适用于 OAuth。</span>' : a.verify_supported === false ? '<span class="hrow-sub">缺少认证索引，暂不支持单号实测。</span>' : `<button type="button" class="secondary" data-verify-account="${esc(a.id)}" ${a.enabled ? '' : 'disabled'}>真实请求测试</button>`}
       <button type="button" class="secondary" data-toggle-account="${esc(a.id)}">${a.enabled ? '停用' : '启用'}</button>
       ${isOAuth ? `<button type="button" class="secondary" data-reauth-account="${esc(a.id)}" data-reauth-provider="${esc(a.provider)}">重新授权</button>` : ''}
@@ -3449,7 +3581,7 @@ async function post(path, data) {
   return v;
 }
 
-async function load(force = false) {
+async function load(force = false, automatic = false) {
   if (loading) return;
   loading = true;
   if ($('#refresh')) $('#refresh').disabled = true;
@@ -3460,14 +3592,20 @@ async function load(force = false) {
     const next = await r.json();
     next.accounts ||= []; next.quotas ||= []; next.settings ||= {};
     state = next;
+    stateError = '';
     if (!governanceDirty()) governanceBase = govAliasesDraft = govExcludedDraft = null;
     lastLoad = Date.now();
     if ($('#sync')) $('#sync').textContent = `更新 ${clock(state.observed_at)}`;
     render();
-    ensureInsights(force);
+    ensureInsights(force, automatic);
     if (!healthData || force) loadHealth(true);
+    return true;
   } catch {
+    stateError = state ? '连接中断，正在显示上次结果，状态未更新' : '连接中断，未取得网关状态';
     if ($('#sync')) $('#sync').textContent = '连接中断';
+    if (state) render();
+    else $('#notice').innerHTML = `<div class="warning read-status"><span>${esc(stateError)}</span><button type="button" class="text-btn" data-retry-state="1">重试</button></div>`;
+    return false;
   } finally {
     loading = false;
     if ($('#refresh')) $('#refresh').disabled = false;
@@ -3475,67 +3613,73 @@ async function load(force = false) {
 }
 
 async function ensureUnifiedUsage(force = false) {
-  if (unifiedLoading) return;
-  const prov = view === 'usage-providers' ? unifiedProvider : '';
-  const sc = view === 'usage-consumers' ? unifiedScope : 'all';
-  const mdl = uFilters.model || '';
-  const ag = uFilters.agent || '';
-  const proj = uFilters.project || '';
-  if (unifiedData && !force && unifiedData.window === unifiedWindow && unifiedData.scope === sc && (unifiedData.provider || '') === prov && !mdl && !ag && !proj && Date.now() - unifiedData.generated_at < 45000) {
+  const key = usageQuery();
+  if (unifiedPending === key) return;
+  if (unifiedKey === key && unifiedData && !unifiedError && !force && Date.now() - unifiedData.generated_at < 45000) {
     mountCharts();
     return;
   }
-  unifiedLoading = true; unifiedError = '';
+  const gen = ++unifiedGeneration;
+  unifiedPending = key;
+  syncReadContexts();
+  unifiedError = '';
+  render();
   try {
-    const q = new URLSearchParams({ window: unifiedWindow, scope: sc });
-    if (prov) q.set('provider', prov);
-    if (mdl) q.set('model', mdl);
-    if (ag) q.set('agent', ag);
-    if (proj) q.set('project', proj);
-    unifiedData = await getApi('unified-usage?' + q.toString());
-    render();
+    const next = await getApi('unified-usage?' + key);
+    if (gen !== unifiedGeneration || key !== usageQuery()) return;
+    unifiedKey = key;
+    unifiedData = next;
   } catch (e) {
+    if (gen !== unifiedGeneration || key !== usageQuery()) return;
+    unifiedKey = key;
     unifiedError = e.message;
-    render();
   } finally {
-    unifiedLoading = false;
+    if (gen === unifiedGeneration) {
+      unifiedPending = '';
+      unifiedLoading = false;
+      if (['overview', 'usage-consumers', 'usage-providers'].includes(view)) render();
+    }
   }
 }
 
 async function loadStream(silent = false) {
-  if (streamLoading) return;
-  streamLoading = true;
-  if (!silent && view === 'stream') render();
+  const key = streamQuery();
+  if (streamPending === key) return;
+  const gen = ++streamGeneration;
+  streamPending = key;
+  syncReadContexts();
+  streamError = '';
+  if ((!silent && view === 'stream') || (!streamData && ['overview', 'stream'].includes(view))) render();
   try {
-    const q = new URLSearchParams({
-      page: String(streamPage),
-      size: '50',
-      filter: streamFilter,
-      ...(streamProvider ? { provider: streamProvider } : {}),
-      ...(streamDevice ? { device: streamDevice } : {}),
-      ...(streamQ.trim() ? { q: streamQ.trim() } : {})
-    });
-    streamData = await getApi('unified-stream?' + q.toString());
-    streamError = '';
+    const next = await getApi('unified-stream?' + key);
+    if (gen !== streamGeneration || key !== streamQuery()) return;
+    streamKey = key;
+    streamData = next;
+    if (next.devices?.length) streamDevices = next.devices;
+    streamReadAt = Date.now();
   } catch (e) {
+    if (gen !== streamGeneration || key !== streamQuery()) return;
+    streamKey = key;
     streamError = e.message;
   } finally {
-    streamLoading = false;
-    if (view === 'stream' || view === 'overview') render();
+    if (gen === streamGeneration) {
+      streamPending = '';
+      streamLoading = false;
+      if (['overview', 'stream'].includes(view)) render();
+    }
   }
 }
-
 function scheduleStream() {
   clearInterval(streamTimer);
   if (streamLive) {
     streamTimer = setInterval(() => {
-      if (document.hidden || $('#drawer')?.open || $('#confirm-dialog')?.open) return;
+      if (document.hidden || inputComposing || $('#drawer')?.open || $('#confirm-dialog')?.open || document.activeElement?.matches?.('input,select,textarea')) return;
       if ((view === 'stream' && streamPage === 0) || view === 'overview') loadStream(true);
     }, 10000);
   }
 }
 
-async function ensureInsights(force = false) {
+async function ensureInsights(force = false, automatic = false) {
   if (['overview', 'slots', 'accounts'].includes(view)) loadImpact(force);
   if (view === 'accounts') {
     await loadSlots(force, true);
@@ -3543,7 +3687,7 @@ async function ensureInsights(force = false) {
     return;
   }
   if (view === 'slots') { await loadSlots(force); return; }
-  if (view === 'stream') { await loadStream(); return; }
+  if (view === 'stream') { if (!automatic || (streamLive && streamPage === 0)) await loadStream(); return; }
   if (view === 'overview') { ensureUnifiedUsage(force); loadStream(true); loadSlots(force, true); return; }
   if (['usage-consumers', 'usage-providers'].includes(view)) { await ensureUnifiedUsage(force); return; }
   if (view === 'system') {
@@ -3586,17 +3730,36 @@ async function loadRequests() {
 }
 
 async function loadLogs(forceDetail = '') {
-  if (logsLoading) return;
+  const kind = logsKind, target = kind === 'errors' ? forceDetail || selectedErrorFile : '';
+  const gen = ++logsGeneration;
   logsLoading = true;
+  logsError = '';
+  if (view === 'system' && sysTab === 'logs') render();
   try {
-    if (logsKind === 'main') mainLogsData = await getApi('logs?kind=main&limit=200');
-    else {
-      errorFilesData = await getApi('logs?kind=errors');
-      const target = forceDetail || selectedErrorFile;
-      if (target) { selectedErrorFile = target; errorDetailData = await getApi('logs?kind=error_detail&name=' + encodeURIComponent(target)); }
+    if (kind === 'main') {
+      const next = await getApi('logs?kind=main&limit=200');
+      if (gen !== logsGeneration) return;
+      mainLogsData = next;
+    } else {
+      const next = await getApi('logs?kind=errors');
+      if (gen !== logsGeneration) return;
+      errorFilesData = next;
+      if (target) {
+        selectedErrorFile = target;
+        const detail = await getApi('logs?kind=error_detail&name=' + encodeURIComponent(target));
+        if (gen !== logsGeneration) return;
+        errorDetailData = detail;
+        errorDetailKey = target;
+      }
     }
-  } catch (e) { toast(e.message); }
-  finally { logsLoading = false; if (view === 'system' && sysTab === 'logs') render(); }
+  } catch (e) {
+    if (gen === logsGeneration) logsError = e.message;
+  } finally {
+    if (gen === logsGeneration) {
+      logsLoading = false;
+      if (view === 'system' && sysTab === 'logs') render();
+    }
+  }
 }
 
 async function loadHealth(silent = false) {
@@ -3604,45 +3767,69 @@ async function loadHealth(silent = false) {
   healthLoading = true;
   try {
     healthData = await getApi('health');
+    healthError = '';
     updateSystemBadge();
-    if (view === 'system' && sysTab === 'maint') render();
   } catch (e) {
+    healthError = e.message;
     if (!silent) toast(e.message);
   } finally {
     healthLoading = false;
+    if (view === 'system' && sysTab === 'maint') render();
   }
 }
 
 async function loadYamlConfig() {
-  if (yamlState.loading) return;
+  if (yamlState.loading || yamlSaving) return;
+  if (yamlState.loaded && yamlState.yaml !== yamlState.original && !await askConfirm({
+    title: '放弃未保存的配置修改？', desc: '重新读取会用服务端当前配置替换本地草稿，不会修改服务端。', okText: '放弃并重新读取'
+  })) return;
   yamlState.loading = true;
+  render();
   try { const d = await getApi('config/yaml'); yamlState = { loaded: true, loading: false, yaml: d.yaml || '', original: d.yaml || '', etag: d.etag || '' }; }
   catch (e) { yamlState.loading = false; toast(e.message); }
   if (view === 'system' && sysTab === 'maint') render();
 }
 
 async function refreshAll() {
-  if (!state || quotaBusy) return;
-  quotaBusy = true;
+  if (!state || quotaBusy || quotaAccountBusy.size) return;
   const list = activeAccounts().filter(a => a.refresh_supported);
-  toast(`正在刷新 ${list.length} 个账号额度…`);
-  for (const a of list) { try { await post('quota/refresh', { id: a.id }); } catch {} }
-  await load(true);
-  quotaBusy = false;
-  toast('额度已刷新');
+  quotaFailures = []; quotaFailuresOpen = false;
+  if (!list.length) { quotaResult = '没有支持额度查询的已启用账号'; render(); toast(quotaResult); return; }
+  quotaBusy = true;
+  let succeeded = 0, failed = 0;
+  quotaResult = `正在查询 0 / ${list.length} 个账号（只查询额度，不发起模型推理）`;
+  render();
+  try {
+    for (const a of list) {
+      try { await post('quota/refresh', { id: a.id }); succeeded++; }
+      catch (e) { failed++; quotaFailures.push({ id:a.id, label:a.note || a.label || provider(a.provider), reason:truncate(e.message, 180) }); }
+      quotaResult = `正在查询 ${succeeded + failed} / ${list.length} · 成功 ${succeeded} · 失败 ${failed}`;
+      render();
+    }
+    const loaded = await load(true);
+    quotaResult = `额度查询完成：成功 ${succeeded} / ${list.length}，失败 ${failed}${failed ? '（失败账号仍显示原读数）' : ''}${loaded ? '' : '；界面回读未确认'}`;
+  } finally {
+    quotaBusy = false;
+    render();
+    toast(quotaResult);
+  }
 }
 
 // --- Delegated Events (Zero Inline Handlers) ---
+document.addEventListener('compositionstart', () => { inputComposing = true; });
+document.addEventListener('compositionend', () => { inputComposing = false; });
 document.addEventListener('input', e => {
   const t = e.target;
+  if (e.isComposing || inputComposing) return;
   if (t.form?.id === 'routing-form') { editRouting(t); return; }
   if (t.id === 'sl-fallbacks') t.dataset.modified = '1';
   if (t.id === 'alias-src') aliasDraft.src = t.value;
   if (t.id === 'alias-dst') aliasDraft.dst = t.value;
   if (t.id === 'stream-search') {
     streamQ = t.value; streamPage = 0;
-    const pos = t.selectionStart;
-    loadStream(true).then(() => { const n = $('#stream-search'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } });
+    render();
+    clearTimeout(streamSearchTimer);
+    streamSearchTimer = setTimeout(() => { if (view === 'stream') loadStream(); }, 180);
     return;
   }
   if (t.id === 'usage-table-search' || t.id === 'search' || t.id === 'logs-filter' || t.id === 'prices-search') {
@@ -3869,6 +4056,7 @@ document.addEventListener('click', async e => {
     if (target.dataset.view) { go(target.dataset.view); return; }
     if (target.dataset.go) { go(target.dataset.go); return; }
     if (target.dataset.streamIdx !== undefined) { streamDetail(Number(target.dataset.streamIdx), target.dataset.streamCompact === '1'); return; }
+    if (target.id === 'reset-stream') { clearTimeout(streamSearchTimer); streamFilter = 'all'; streamDevice = streamProvider = streamQ = ''; streamPage = 0; await loadStream(); return; }
     if (target.dataset.sfilter) { streamFilter = target.dataset.sfilter; streamPage = 0; loadStream(); return; }
     if (target.id === 'toggle-stream-live') { streamLive = !streamLive; scheduleStream(); render(); return; }
     if (target.id === 'refresh-stream' || target.id === 'retry-stream') { await loadStream(); return; }
@@ -3912,7 +4100,7 @@ document.addEventListener('click', async e => {
       else if (k in uFilters) { uFilters[k] = ''; }
       unifiedData = null; render(); await ensureUnifiedUsage(true); return;
     }
-    if (target.dataset.uwin && !unifiedLoading) { unifiedWindow = target.dataset.uwin; unifiedData = null; render(); await ensureUnifiedUsage(true); return; }
+    if (target.dataset.uwin) { unifiedWindow = target.dataset.uwin; unifiedData = null; render(); await ensureUnifiedUsage(true); return; }
     if (target.dataset.openPool) {
       if ($('#drawer').open) $('#drawer').close();
       HGRouting.select(target.dataset.openPool);
@@ -3930,7 +4118,7 @@ document.addEventListener('click', async e => {
     if (target.dataset.useGrant !== undefined) { await useResetGrant(target.dataset.grantAccount, target.dataset.useGrant, target.dataset.grantTitle, target.dataset.grantWindows); return; }
     if (target.dataset.provider) { await begin(target.dataset.provider); return; }
     if (target.dataset.copy !== undefined) { await navigator.clipboard.writeText(target.dataset.copy); toast('已复制'); return; }
-    if (target.id === 'refresh') { await load(true); return; }
+    if (target.id === 'refresh' || target.dataset.retryState) { await load(true); return; }
     if (target.id === 'logout') { await post('logout', {}); location.replace('/login'); return; }
     if (target.id === 'add-account') { add(); return; }
     if (target.id === 'query-quotas') { await refreshAll(); return; }
@@ -3963,7 +4151,19 @@ document.addEventListener('click', async e => {
       openDrawer(`<p class="eyebrow">修改备注</p><h2 id="drawer-title">重命名客户端</h2><form id="alias-modal-form" data-app-id="${esc(target.dataset.alias)}"><label class="field" for="app-alias">备注名<input id="app-alias" maxlength="32" value="${esc(target.dataset.aliasCurrent || '')}" autofocus></label><div class="actions"><button type="submit" class="primary full">保存</button></div></form>`, false);
       return;
     }
-    if (target.dataset.refreshAccount) { await post('quota/refresh', { id: target.dataset.refreshAccount }); await load(true); detail(target.dataset.refreshAccount); toast('额度已更新'); return; }
+    if (target.dataset.refreshAccount) {
+      const id = target.dataset.refreshAccount;
+      if (quotaBusy || quotaAccountBusy.has(id)) return;
+      quotaAccountBusy.add(id); target.disabled = true;
+      try {
+        await post('quota/refresh', { id });
+        const loaded = await load(true);
+        quotaAccountBusy.delete(id);
+        if ($('#drawer')?.open && target.isConnected) detail(id);
+        toast(loaded ? '额度已更新' : '额度已查询，界面回读未确认');
+      } finally { quotaAccountBusy.delete(id); if (target.isConnected) target.disabled = false; }
+      return;
+    }
     if (target.dataset.verifyAccount) {
       const a = state.accounts.find(x => x.id === target.dataset.verifyAccount);
       if (!a || !a.enabled || a.kind === 'api_key' || a.verify_supported === false) return toast('仅支持测试有认证索引且已启用的 OAuth 账号');
@@ -3987,7 +4187,15 @@ document.addEventListener('click', async e => {
           okText: '开始 IQ 实测',
         });
         if (!ok) return;
+      } else {
+        const fingerprint = mode === 'fingerprint';
+        if (!await askConfirm({
+          title: fingerprint ? '发起真实模型指纹测试？' : '发起真实轻量探测？',
+          desc: `${a.email || a.label}\n${fingerprint ? '提交 24 个指纹问题，与基线比较。' : '发送轻量请求（约 26 tok）。'}会消耗账号额度，可能产生费用。`,
+          okText: fingerprint ? '开始指纹测试' : '开始探测',
+        })) return;
       }
+      if (!target.isConnected) return;
       const origText = target.textContent;
       target.disabled = true;
       target.textContent = mode === 'fingerprint' ? '指纹实测中…' : (mode === 'iq' || mode === 'canary') ? '4 题并发实测中…' : '探测中…';
@@ -4007,7 +4215,7 @@ document.addEventListener('click', async e => {
           toast(`轻量探测完成：${p.actual_model || p.requested_model || '—'} · ${sb}${p.turn_state_bytes ? ` · ${p.turn_state_bytes}B` : ''}`);
         }
         render();
-        if ($('#drawer')?.open) detail(a.id);
+        if ($('#drawer')?.open && target.isConnected) detail(a.id);
       } finally {
         if (target.isConnected) {
           target.disabled = false;
@@ -4132,7 +4340,7 @@ document.addEventListener('click', async e => {
       return;
     }
     if (target.id === 'load-yaml') { await loadYamlConfig(); return; }
-    if (target.id === 'reset-yaml-draft') { yamlState.yaml = yamlState.original; render(); return; }
+    if (target.id === 'reset-yaml-draft') { if (yamlState.yaml !== yamlState.original && await askConfirm({title:'还原未保存的配置修改？', desc:'只丢弃本地草稿，不修改网关。', okText:'还原草稿'})) { yamlState.yaml = yamlState.original; render(); } return; }
     if (target.id === 'preview-yaml-diff') {
       const diff = computeLineDiff(yamlState.original, yamlState.yaml);
       if (!diff.changed) { toast('未改动'); return; }
@@ -4140,11 +4348,17 @@ document.addEventListener('click', async e => {
       return;
     }
     if (target.id === 'confirm-save-yaml') {
-      const res = await post('config/yaml', { yaml: yamlState.yaml, etag: yamlState.etag });
-      yamlState.original = yamlState.yaml; if (res.etag) yamlState.etag = res.etag;
-      $('#drawer').close(); await load(true); toast('配置已生效'); return;
+      if (yamlSaving) return;
+      yamlSaving = true; target.disabled = true;
+      try {
+        const res = await post('config/yaml', { yaml: yamlState.yaml, etag: yamlState.etag });
+        yamlState.original = yamlState.yaml; if (res.etag) yamlState.etag = res.etag;
+        $('#drawer').close(); await load(true); toast('配置已生效');
+      } finally { yamlSaving = false; if (target.isConnected) target.disabled = false; }
+      return;
     }
-    if (target.id === 'refresh-logs') { await loadLogs(selectedErrorFile); return; }
+    if (target.id === 'retry-health') { await loadHealth(); return; }
+    if (target.id === 'refresh-logs' || target.id === 'refresh-logs-retry') { await loadLogs(selectedErrorFile); return; }
     if (target.id === 'retry-slots') { await loadSlots(true); return; }
     if (target.id === 'new-slot-btn') { openSlotEditor(null); return; }
     if (target.id === 'check-all-slots') { await checkAllSlotDirectories(); return; }
@@ -4186,7 +4400,7 @@ function showTip(t) {
 
 function schedule() {
   clearInterval(pollTimer);
-  if (autoOn()) pollTimer = setInterval(() => { if (!document.hidden && !$('#drawer')?.open && !$('#confirm-dialog')?.open && !document.activeElement?.matches?.('input,select,textarea')) load(true); }, 60000);
+  if (autoOn()) pollTimer = setInterval(() => { if (!document.hidden && !$('#drawer')?.open && !$('#confirm-dialog')?.open && !document.activeElement?.matches?.('input,select,textarea')) load(true, true); }, 60000);
 }
 
 document.addEventListener('mouseover', e => showTip(e.target.closest?.('[data-tip]')));
@@ -4210,7 +4424,6 @@ try {
 if (!globalThis.echarts) $('script[src="/api/vendor/echarts.min.js"]')?.addEventListener?.('load', mountCharts);
 applyRoute(location.hash.slice(1));
 load();
-if (['overview', 'usage-consumers', 'usage-providers'].includes(view)) ensureUnifiedUsage();
 schedule();
 scheduleStream();
 $('#drawer')?.addEventListener?.('close', () => {
@@ -4218,4 +4431,4 @@ $('#drawer')?.addEventListener?.('close', () => {
   restoreControl(drawerOpener);
   drawerOpener = null;
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - lastLoad > 15000) load(true); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - lastLoad > 15000) load(true, true); });
